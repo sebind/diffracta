@@ -268,16 +268,36 @@ function createDefaultRestraints() {
   };
 }
 
+const WAVELENGTH_LABELS = {
+  '1.5406': 'Cu Kα₁ (1.5406 Å)',
+  '1.5418': 'Cu Kα (1.5418 Å)',
+  '1.7890': 'Co Kα₁ (1.7890 Å)',
+  '0.7093': 'Mo Kα₁ (0.7093 Å)',
+  '2.2897': 'Cr Kα₁ (2.2897 Å)',
+  '1.9360': 'Fe Kα₁ (1.9360 Å)'
+};
+
 const state = {
   pattern: null,           // Single active XRD pattern { filename, label, two_theta, intensity, color }
   localDb: [],
   dbResults: [],
   activeReference: null,
   indexed: { system: 'Hexagonal', cell: { a: 3.2498, b: 3.2498, c: 5.2066 }, peaks: [] },
+  minPeakIntensity: 5,     // Minimum relative intensity I (%) for peaks in the Miller Indices list
+  allIndexedPeaks: [],     // Full candidate peak pool before intensity limit filtering
+  detectedPeakFloor: 5.5,  // Minimum prominence (%) used when building allIndexedPeaks
+  peaksIndexedMode: 'ref', // 'ref' | 'cell' | 'raw'
+  deletedPeakPositions: [],// 2theta positions manually deleted via × until next indexing/load
   rietveld: null,
   viewMode: 'pattern',     // 'pattern' | 'rietveld'
   manualMode: true,        // Interactive Manual Edit Mode for Axis Labels, Legend, & Miller Indices
   showHkl: true,
+  intensityScale: 'linear',// 'linear' | 'sqrt' | 'log'
+  smoothWindow: 0,         // 0 | 5 | 9 | 15 (Savitzky-Golay)
+  subtractBg: false,       // Non-destructive SNIP baseline subtraction
+  wavelength: 1.5406,      // Active X-ray wavelength (Å)
+  processedCacheKey: '',
+  processedIntensity: null,
   dbSource: 'all',
   min2Theta: 20,
   max2Theta: 70,
@@ -304,21 +324,253 @@ const state = {
   hoveredBox: null,
   draggingItem: null,
   panningRange: null,
+  boxZoom: null,           // Shift+Drag 2theta box zoom selection
   editingTarget: null,
   cursor2Theta: null,
   cursorIntensity: null,
-  highlightedPeakIdx: -1
+  highlightedPeakIdx: -1,
+  undoStack: [],
+  redoStack: []
 };
 
+// Offscreen base-plot cache: makes pointermove, hover & highlight O(1) GPU blit (<0.5ms)
+let basePlotCanvas = null;
+let basePlotDirty = true;
 let rafRenderPending = false;
+let rafNeedsFullRedraw = true;
+const domCache = {};
 
-function scheduleRenderGraph() {
+function getCachedEl(id) {
+  if (!domCache[id]) domCache[id] = document.getElementById(id);
+  return domCache[id];
+}
+
+function invalidatePlotCache() {
+  basePlotDirty = true;
+}
+
+function invalidateSignalCache() {
+  state.processedCacheKey = '';
+  state.processedIntensity = null;
+  basePlotDirty = true;
+}
+
+function scheduleRenderGraph(baseDirty = true) {
+  if (baseDirty) {
+    basePlotDirty = true;
+    rafNeedsFullRedraw = true;
+  }
   if (rafRenderPending) return;
   rafRenderPending = true;
   window.requestAnimationFrame(() => {
     rafRenderPending = false;
-    renderGraph();
+    const needFull = rafNeedsFullRedraw || basePlotDirty;
+    rafNeedsFullRedraw = false;
+    if (needFull) {
+      renderGraph();
+    } else {
+      renderOverlaysOnly();
+    }
   });
+}
+
+function nextPaintFrame() {
+  return new Promise((resolve) => window.requestAnimationFrame(() => window.setTimeout(resolve, 0)));
+}
+
+function getActiveWavelength() {
+  const w = Number(state.wavelength);
+  return Number.isFinite(w) && w > 0.1 ? w : 1.5406;
+}
+
+function getWavelengthLabel() {
+  const key = getActiveWavelength().toFixed(4);
+  return WAVELENGTH_LABELS[key] || `λ = ${key} Å`;
+}
+
+/* =========================================================================
+   SIGNAL PROCESSING: SAVITZKY-GOLAY SMOOTHING, SNIP BASELINE & SCALE
+   ========================================================================= */
+function savitzkyGolaySmooth(ys, win) {
+  const n = ys.length;
+  if (!win || win < 5 || n < win) return ys;
+  let coeffs, norm;
+  if (win === 5) {
+    coeffs = [-3, 12, 17, 12, -3];
+    norm = 35;
+  } else if (win === 9) {
+    coeffs = [-21, 14, 39, 54, 59, 54, 39, 14, -21];
+    norm = 231;
+  } else {
+    coeffs = [-78, -13, 42, 87, 122, 147, 162, 167, 162, 147, 122, 87, 42, -13, -78];
+    norm = 1105;
+  }
+  const half = (coeffs.length - 1) >> 1;
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    let acc = 0;
+    for (let k = -half; k <= half; k++) {
+      const idx = i + k < 0 ? 0 : i + k >= n ? n - 1 : i + k;
+      acc += ys[idx] * coeffs[k + half];
+    }
+    out[i] = Math.max(0, acc / norm);
+  }
+  return out;
+}
+
+function estimateSnipBackground(ys, iterations = 24) {
+  const n = ys.length;
+  if (n < 16) return new Array(n).fill(0);
+  const w = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = Math.max(0, ys[i]);
+    w[i] = Math.log(Math.log(Math.sqrt(v + 1.0) + 1.0) + 1.0);
+  }
+  const tmp = new Float64Array(n);
+  const maxStep = Math.min(iterations, Math.max(4, Math.floor(n / 18)));
+  for (let p = maxStep; p >= 1; p--) {
+    for (let i = 0; i < n; i++) {
+      const iL = i - p >= 0 ? i - p : 0;
+      const iR = i + p < n ? i + p : n - 1;
+      const avg = 0.5 * (w[iL] + w[iR]);
+      tmp[i] = w[i] < avg ? w[i] : avg;
+    }
+    w.set(tmp);
+  }
+  const bg = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const e1 = Math.exp(w[i]) - 1.0;
+    const e2 = Math.exp(e1) - 1.0;
+    bg[i] = Math.max(0, e2 * e2 - 1.0);
+  }
+  return bg;
+}
+
+function getActiveDisplayIntensity() {
+  if (!state.pattern || !Array.isArray(state.pattern.intensity)) return [];
+  const raw = state.pattern.intensity;
+  const key = `${state.pattern.filename || ''}|${raw.length}|${state.smoothWindow}|${state.subtractBg ? 1 : 0}`;
+  if (state.processedCacheKey === key && Array.isArray(state.processedIntensity)) {
+    return state.processedIntensity;
+  }
+  let arr = raw;
+  if (state.smoothWindow >= 5) {
+    arr = savitzkyGolaySmooth(arr, state.smoothWindow);
+  }
+  if (state.subtractBg) {
+    const bg = estimateSnipBackground(arr, 24);
+    arr = arr.map((v, idx) => Math.max(0, v - bg[idx]));
+  }
+  state.processedCacheKey = key;
+  state.processedIntensity = arr;
+  return arr;
+}
+
+function normalizeIntensityForScale(val, minVal, maxVal, scaleMode = state.intensityScale) {
+  const delta = Math.max(0, val - minVal);
+  const span = Math.max(maxVal - minVal, 1e-3);
+  if (scaleMode === 'sqrt') {
+    return Math.sqrt(delta) / Math.sqrt(span);
+  }
+  if (scaleMode === 'log') {
+    return Math.log10(1 + delta) / Math.log10(1 + span);
+  }
+  return delta / span;
+}
+
+function refPeakTwoThetaForWavelength(pk, wavelength = getActiveWavelength()) {
+  const dVal = Number(pk.d);
+  if (Number.isFinite(dVal) && dVal > 0 && Math.abs(wavelength - 1.5406) > 1e-4) {
+    const sTh = wavelength / (2 * dVal);
+    if (sTh > 0 && sTh < 0.998) return (2 * Math.asin(sTh) * 180) / Math.PI;
+    return NaN;
+  }
+  let tt = Number(pk.two_theta);
+  if ((!Number.isFinite(tt) || tt <= 0) && Number.isFinite(dVal) && dVal > 0) {
+    const sTh = wavelength / (2 * dVal);
+    if (sTh > 0 && sTh < 0.998) tt = (2 * Math.asin(sTh) * 180) / Math.PI;
+  }
+  return tt;
+}
+
+/* =========================================================================
+   UNDO / REDO HISTORY STACK FOR MANUAL EDITS
+   ========================================================================= */
+function captureEditSnapshot() {
+  return {
+    labels: {
+      xAxis: state.labels.xAxis,
+      yAxis: state.labels.yAxis,
+      legend: state.labels.legend,
+      refTag: state.labels.refTag,
+      legendOffset: { ...(state.labels.legendOffset || { dx: 0, dy: 0 }) },
+      refOffset: { ...(state.labels.refOffset || { dx: 0, dy: 0 }) }
+    },
+    minPeakIntensity: state.minPeakIntensity,
+    allIndexedPeaks: (state.allIndexedPeaks || []).map((pk) => ({
+      ...pk,
+      hkl: Array.isArray(pk.hkl) ? [...pk.hkl] : pk.hkl
+    })),
+    deletedPeakPositions: [...(state.deletedPeakPositions || [])]
+  };
+}
+
+function updateUndoRedoButtonsUI() {
+  const uBtn = document.getElementById('undoBtn');
+  const rBtn = document.getElementById('redoBtn');
+  if (uBtn) uBtn.disabled = state.undoStack.length === 0;
+  if (rBtn) rBtn.disabled = state.redoStack.length === 0;
+}
+
+function pushUndoSnapshot() {
+  state.undoStack.push(captureEditSnapshot());
+  if (state.undoStack.length > 40) state.undoStack.shift();
+  state.redoStack = [];
+  updateUndoRedoButtonsUI();
+}
+
+function restoreEditSnapshot(snap) {
+  if (!snap) return;
+  state.labels = {
+    xAxis: snap.labels.xAxis,
+    yAxis: snap.labels.yAxis,
+    legend: snap.labels.legend,
+    refTag: snap.labels.refTag,
+    legendOffset: { ...(snap.labels.legendOffset || { dx: 0, dy: 0 }) },
+    refOffset: { ...(snap.labels.refOffset || { dx: 0, dy: 0 }) }
+  };
+  if (state.pattern && snap.labels.legend) state.pattern.label = snap.labels.legend;
+  state.minPeakIntensity = snap.minPeakIntensity;
+  const limEl = document.getElementById('peakIntensityLimitInput');
+  if (limEl) limEl.value = state.minPeakIntensity;
+  state.allIndexedPeaks = (snap.allIndexedPeaks || []).map((pk) => ({
+    ...pk,
+    hkl: Array.isArray(pk.hkl) ? [...pk.hkl] : pk.hkl
+  }));
+  state.deletedPeakPositions = [...(snap.deletedPeakPositions || [])];
+  applyPeakIntensityFilter();
+  syncLabelInputs();
+  renderTraceList();
+  renderHklTable();
+  invalidatePlotCache();
+  renderGraph();
+  updateUndoRedoButtonsUI();
+}
+
+function undoEdit() {
+  if (!state.undoStack.length) return;
+  state.redoStack.push(captureEditSnapshot());
+  const prev = state.undoStack.pop();
+  restoreEditSnapshot(prev);
+  showToast('Undid last edit', 'info', 1400);
+}
+
+function redoEdit() {
+  if (!state.redoStack.length) return;
+  state.undoStack.push(captureEditSnapshot());
+  const next = state.redoStack.pop();
+  restoreEditSnapshot(next);
+  showToast('Redid edit', 'info', 1400);
 }
 
 function escapeHtml(val) {
@@ -1466,14 +1718,34 @@ function detectPeaksClient(twoTheta, intensity, prominencePct = 5.5, minDistDeg 
 
   const candidates = [];
   for (let i = 2; i < n - 2; i++) {
+    const h = net[i];
     if (
-      net[i] >= minHeight &&
-      net[i] >= net[i - 1] &&
-      net[i] >= net[i + 1] &&
-      net[i] > net[i - 2] &&
-      net[i] > net[i + 2]
+      h >= minHeight &&
+      h >= net[i - 1] &&
+      h >= net[i + 1] &&
+      h > net[i - 2] &&
+      h > net[i + 2]
     ) {
-      candidates.push(i);
+      let minLeft = h, hitLeft = false;
+      for (let l = i - 1; l >= 0; l--) {
+        if (net[l] > h) { hitLeft = true; break; }
+        if (net[l] < minLeft) minLeft = net[l];
+      }
+      let minRight = h, hitRight = false;
+      for (let r = i + 1; r < n; r++) {
+        if (net[r] > h) { hitRight = true; break; }
+        if (net[r] < minRight) minRight = net[r];
+      }
+      const saddle = (hitLeft && hitRight)
+        ? Math.max(minLeft, minRight)
+        : hitLeft
+          ? minLeft
+          : hitRight
+            ? minRight
+            : Math.min(minLeft, minRight);
+      if (h - saddle >= minHeight) {
+        candidates.push(i);
+      }
     }
   }
 
@@ -1659,18 +1931,49 @@ function searchMatchClient(
   return ranked.sort((a, b) => (b.fom - a.fom) || (b.matched_peaks - a.matched_peaks));
 }
 
-function assignMillerIndicesClient(twoTheta, intensity, referencePhase, system, cell, toleranceDeg = 0.55) {
-  const expPeaks = detectPeaksClient(twoTheta, intensity, 5.5);
+function assignMillerIndicesClient(
+  twoTheta,
+  intensity,
+  referencePhase,
+  system,
+  cell,
+  toleranceDeg = 0.55,
+  minIntensityPct = null,
+  prominencePct = null
+) {
+  const hasExplicitMin = minIntensityPct !== null && minIntensityPct !== undefined && Number.isFinite(Number(minIntensityPct));
+  const minInt = hasExplicitMin ? Math.max(0, Number(minIntensityPct)) : 0;
+  const effProm = prominencePct !== null && prominencePct !== undefined && Number.isFinite(Number(prominencePct))
+    ? Math.max(0.5, Number(prominencePct))
+    : (hasExplicitMin ? Math.max(1.0, Math.min(5.5, minInt)) : 5.5);
+  const lam = getActiveWavelength();
+  const rawDetected = detectPeaksClient(twoTheta, intensity, effProm);
+  if (Math.abs(lam - 1.5406) > 1e-4) {
+    rawDetected.forEach((ep) => {
+      const sTh = Math.sin((ep.two_theta / 2) * (Math.PI / 180));
+      if (sTh > 1e-6) ep.d = Number((lam / (2 * sTh)).toFixed(4));
+    });
+  }
+  const expPeaks = hasExplicitMin ? rawDetected.filter((ep) => ep.intensity >= minInt) : rawDetected;
   let refPeaks = [];
   let usedSys = system || 'Hexagonal';
   let usedCell = cell || { a: 3.2498, b: 3.2498, c: 5.2066, alpha: 90, beta: 90, gamma: 120 };
 
   if (referencePhase && referencePhase.peaks && referencePhase.peaks.length) {
-    refPeaks = referencePhase.peaks;
+    if (Math.abs(lam - 1.5406) > 1e-4) {
+      refPeaks = referencePhase.peaks
+        .map((rp) => {
+          const tt = refPeakTwoThetaForWavelength(rp, lam);
+          return Number.isFinite(tt) ? { ...rp, two_theta: Number(tt.toFixed(4)) } : null;
+        })
+        .filter(Boolean);
+    } else {
+      refPeaks = referencePhase.peaks;
+    }
     usedSys = referencePhase.system || usedSys;
     usedCell = referencePhase.cell || usedCell;
   } else {
-    refPeaks = computeDSpacingsClient(usedSys, usedCell, 1.5406, twoTheta[0], twoTheta[twoTheta.length - 1], 4);
+    refPeaks = computeDSpacingsClient(usedSys, usedCell, lam, twoTheta[0], twoTheta[twoTheta.length - 1], 4);
   }
 
   const usedHkls = new Set();
@@ -1682,7 +1985,7 @@ function assignMillerIndicesClient(twoTheta, intensity, referencePhase, system, 
   );
   if (needsCellFallback && usedCell && Number(usedCell.a) > 0) {
     try {
-      calcCellPeaks = computeDSpacingsClient(usedSys, usedCell, 1.5406, twoTheta[0], twoTheta[twoTheta.length - 1], 4);
+      calcCellPeaks = computeDSpacingsClient(usedSys, usedCell, lam, twoTheta[0], twoTheta[twoTheta.length - 1], 4);
     } catch (_) {
       calcCellPeaks = null;
     }
@@ -2572,6 +2875,10 @@ function resetRietveldStatsUI() {
 function loadPreset(presetName) {
   const { pattern, ref, localDb } = synthesizeSinglePreset(presetName);
   state.pattern = pattern;
+  invalidateSignalCache();
+  state.undoStack = [];
+  state.redoStack = [];
+  updateUndoRedoButtonsUI();
   state.localDb = localDb;
   state.activeReference = ref;
   state.min2Theta = pattern.min_2theta;
@@ -2586,13 +2893,7 @@ function loadPreset(presetName) {
   state.labels.refOffset = { dx: 0, dy: 0 };
   syncLabelInputs();
 
-  state.indexed = assignMillerIndicesClient(
-    pattern.two_theta,
-    pattern.intensity,
-    ref,
-    ref.system,
-    ref.cell
-  );
+  populatePeakPoolFromPattern('ref', ref.system, ref.cell);
   state.dbResults = localDb.map((p) => enrichPhaseClient(p));
   state.rietveld = null;
   resetRietveldStatsUI();
@@ -2657,6 +2958,7 @@ function bindEvents() {
     tryResolveReferenceFromTagText(e.target.value);
   });
   document.getElementById('resetLabelsBtn').addEventListener('click', () => {
+    pushUndoSnapshot();
     state.labels.xAxis = '2θ (degree)';
     state.labels.yAxis = 'Intensity (a.u.)';
     state.labels.legend = state.pattern ? state.pattern.label : 'Sample';
@@ -2665,8 +2967,118 @@ function bindEvents() {
     state.labels.refOffset = { dx: 0, dy: 0 };
     (state.indexed.peaks || []).forEach((pk) => { pk.dx = 0; pk.dy = 0; });
     syncLabelInputs();
+    invalidatePlotCache();
     renderGraph();
     showToast('Graph labels & positions reset', 'info');
+  });
+
+  // Signal Processing & Optics Controls (Scale, Savitzky-Golay, SNIP BG, Wavelength)
+  document.querySelectorAll('.scale-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.intensityScale = btn.dataset.iscale || 'linear';
+      document.querySelectorAll('.scale-pill').forEach((b) => b.classList.toggle('active', b === btn));
+      invalidatePlotCache();
+      renderGraph();
+    });
+  });
+
+  document.getElementById('smoothSelect').addEventListener('change', (e) => {
+    state.smoothWindow = parseInt(e.target.value, 10) || 0;
+    invalidateSignalCache();
+    renderGraph();
+    showToast(state.smoothWindow ? `Savitzky–Golay ${state.smoothWindow}-pt smoothing enabled` : 'Smoothing disabled', 'info', 1600);
+  });
+
+  document.getElementById('subtractBgBtn').addEventListener('click', (e) => {
+    state.subtractBg = !state.subtractBg;
+    e.target.classList.toggle('active', state.subtractBg);
+    e.target.setAttribute('aria-pressed', state.subtractBg ? 'true' : 'false');
+    e.target.textContent = state.subtractBg ? 'BG Sub: ON' : 'BG Sub: OFF';
+    invalidateSignalCache();
+    renderGraph();
+    showToast(state.subtractBg ? 'SNIP baseline subtraction applied (non-destructive)' : 'Showing raw baseline', 'info', 1800);
+  });
+
+  document.getElementById('wavelengthSelect').addEventListener('change', (e) => {
+    const val = parseFloat(e.target.value);
+    state.wavelength = Number.isFinite(val) && val > 0.1 ? val : 1.5406;
+    const lam = getActiveWavelength();
+    (state.allIndexedPeaks || []).forEach((pk) => {
+      const sTh = Math.sin((pk.two_theta / 2) * (Math.PI / 180));
+      if (sTh > 1e-6) pk.d_obs = Number((lam / (2 * sTh)).toFixed(4));
+    });
+    state.rietveld = null;
+    resetRietveldStatsUI();
+    renderHklTable();
+    invalidatePlotCache();
+    renderGraph();
+    showToast(`Radiation source set to ${getWavelengthLabel()}`, 'info', 2000);
+  });
+
+  // Undo / Redo Buttons
+  document.getElementById('undoBtn').addEventListener('click', undoEdit);
+  document.getElementById('redoBtn').addEventListener('click', redoEdit);
+
+  // Session Save / Open & Vector SVG Export
+  document.getElementById('saveSessionBtn').addEventListener('click', saveWorkspaceSession);
+  document.getElementById('loadSessionInput').addEventListener('change', async (e) => {
+    if (!e.target.files.length) return;
+    await loadWorkspaceSessionFile(e.target.files[0]);
+    e.target.value = '';
+  });
+  document.getElementById('downloadSvgBtn').addEventListener('click', downloadPublicationSvg);
+
+  // Keyboard Shortcuts Modal
+  const openShortcutsModal = () => {
+    document.getElementById('shortcutsModal').hidden = false;
+  };
+  const closeShortcutsModal = () => {
+    document.getElementById('shortcutsModal').hidden = true;
+  };
+  document.getElementById('shortcutsHelpBtn').addEventListener('click', openShortcutsModal);
+  document.getElementById('closeShortcutsBtn').addEventListener('click', closeShortcutsModal);
+  document.getElementById('shortcutsModal').addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) closeShortcutsModal();
+  });
+
+  // Peak Table Quick Actions (Toggle All Labels + Copy TSV)
+  document.getElementById('toggleAllHklBtn').addEventListener('click', () => {
+    const peaks = (state.indexed && state.indexed.peaks) || [];
+    if (!peaks.length) return;
+    pushUndoSnapshot();
+    const anyShown = peaks.some((pk) => pk.show_label);
+    peaks.forEach((pk) => {
+      if (!anyShown && !pk.hkl_str) pk.hkl_str = '(100)';
+      pk.show_label = !anyShown;
+    });
+    renderHklTable();
+    invalidatePlotCache();
+    renderGraph();
+  });
+
+  document.getElementById('copyPeaksBtn').addEventListener('click', async () => {
+    const peaks = (state.indexed && state.indexed.peaks) || [];
+    if (!peaks.length) {
+      showToast('No peaks to copy', 'info', 1600);
+      return;
+    }
+    const header = ['No', '(hkl)', '2Theta_deg', 'd_A', 'I_pct', 'FWHM_deg'].join('\t');
+    const lines = peaks.map((pk, idx) => [
+      idx + 1,
+      pk.hkl_str || '-',
+      pk.two_theta.toFixed(3),
+      pk.d_obs.toFixed(4),
+      pk.intensity.toFixed(1),
+      (pk.fwhm || 0.24).toFixed(3)
+    ].join('\t'));
+    const tsv = [header, ...lines].join('\n');
+    try {
+      await navigator.clipboard.writeText(tsv);
+      showToast(`Copied ${peaks.length} peaks (TSV) to clipboard`, 'ok', 2000);
+    } catch (_) {
+      downloadReportCsv();
+      showToast('Clipboard unavailable — downloaded CSV instead', 'info', 2200);
+    }
   });
 
   // Database Upload (.cif, .json, .sq)
@@ -2787,28 +3199,47 @@ function bindEvents() {
   });
 
   document.getElementById('addCustomHklBtn').addEventListener('click', () => {
-    if (!state.indexed.peaks) state.indexed.peaks = [];
+    pushUndoSnapshot();
+    if (!Array.isArray(state.allIndexedPeaks)) state.allIndexedPeaks = [];
+    const lam = getActiveWavelength();
     const mid2T = Number(((state.min2Theta + state.max2Theta) / 2).toFixed(2));
-    const dVal = Number((1.5406 / (2 * Math.sin((mid2T / 2) * (Math.PI / 180)))).toFixed(4));
-    state.indexed.peaks.push({
+    const dVal = Number((lam / (2 * Math.sin((mid2T / 2) * (Math.PI / 180)))).toFixed(4));
+    const defaultInt = Math.max(50, Math.min(100, Math.ceil(Number(state.minPeakIntensity) || 0)));
+    const customPeak = {
       two_theta: mid2T,
       two_theta_calc: mid2T,
       d_obs: dVal,
       d_calc: dVal,
       fwhm: 0.24,
-      intensity: 50,
-      intensity_raw: 500,
+      intensity: defaultInt,
+      intensity_raw: defaultInt * 10,
       hkl: [1, 0, 0],
       hkl_str: '(100)',
       indexed: true,
       show_label: true,
       dx: 0,
       dy: 0
-    });
-    state.indexed.peaks.sort((a, b) => a.two_theta - b.two_theta);
+    };
+    state.allIndexedPeaks.push(customPeak);
+    state.allIndexedPeaks.sort((a, b) => a.two_theta - b.two_theta);
+    applyPeakIntensityFilter();
     renderHklTable();
+    invalidatePlotCache();
     renderGraph();
   });
+
+  const handlePeakIntensityLimitChange = () => {
+    state.minPeakIntensity = readPeakIntensityLimitFromUI();
+    if (state.editingTarget && state.editingTarget.type === 'hkl') {
+      closeInlineEditor();
+    }
+    ensurePeakPoolForCurrentLimit();
+    applyPeakIntensityFilter();
+    renderHklTable();
+    scheduleRenderGraph();
+  };
+  document.getElementById('peakIntensityLimitInput').addEventListener('input', handlePeakIntensityLimitChange);
+  document.getElementById('peakIntensityLimitInput').addEventListener('change', handlePeakIntensityLimitChange);
 
   document.getElementById('assignHklBtn').addEventListener('click', () => runIndexPeaks(false));
   document.getElementById('runRietveldBtn').addEventListener('click', runRietveld);
@@ -2874,11 +3305,18 @@ function bindEvents() {
     }
   });
 
-  // Global keyboard shortcuts (Escape closes active popups/modals)
+  // Global keyboard shortcuts
   document.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '');
+    const isEditingText = tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(e.target && e.target.isContentEditable);
+
     if (e.key === 'Escape') {
       if (!document.getElementById('canvasInlineEditor').hidden) {
         closeInlineEditor();
+        return;
+      }
+      if (!document.getElementById('shortcutsModal').hidden) {
+        document.getElementById('shortcutsModal').hidden = true;
         return;
       }
       if (!document.getElementById('reportModal').hidden) {
@@ -2893,9 +3331,50 @@ function bindEvents() {
       if (!document.getElementById('dbIndexModal').hidden) {
         closeDbIndexModal();
       }
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && !isEditingText) {
+      const k = e.key.toLowerCase();
+      if (k === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        undoEdit();
+        return;
+      }
+      if (k === 'y' || (k === 'z' && e.shiftKey)) {
+        e.preventDefault();
+        redoEdit();
+        return;
+      }
+    }
+
+    if (isEditingText || e.ctrlKey || e.metaKey || e.altKey) return;
+    const anyModalOpen =
+      !document.getElementById('reportModal').hidden ||
+      !document.getElementById('restraintsModal').hidden ||
+      !document.getElementById('dbIndexModal').hidden ||
+      !document.getElementById('shortcutsModal').hidden;
+    if (e.key === '?') {
+      e.preventDefault();
+      const sm = document.getElementById('shortcutsModal');
+      sm.hidden = !sm.hidden;
+      return;
+    }
+    if (anyModalOpen) return;
+
+    const lower = e.key.toLowerCase();
+    if (lower === 'm') {
+      document.getElementById('manualModeBtn').click();
+    } else if (lower === 'h') {
+      document.getElementById('toggleHklBtn').click();
+    } else if (lower === 'f') {
+      document.getElementById('resetZoomBtn').click();
+    } else if (lower === 'r') {
+      runRietveld();
     }
   });
 
+  bindHklTableDelegation();
   bindInteractiveCanvasEvents();
 }
 
@@ -2929,6 +3408,15 @@ function bindInteractiveCanvasEvents() {
     const { cx, cy, relX, relY } = getCanvasCoords(e.clientX, e.clientY);
     const left = 165, right = 1735, top = 65, bottom = 1365;
 
+    // Shift+Drag initiates precise 2theta Box Zoom
+    if (e.shiftKey && cx >= left && cx <= right && cy >= top && cy <= bottom) {
+      state.boxZoom = { startX: cx, curX: cx };
+      canvas.style.cursor = 'col-resize';
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+      scheduleRenderGraph(false);
+      return;
+    }
+
     if (state.manualMode) {
       const hit = findHitBox(cx, cy);
       if (hit) {
@@ -2938,7 +3426,8 @@ function bindInteractiveCanvasEvents() {
           startY: cy,
           relX,
           relY,
-          moved: false
+          moved: false,
+          snapshotPushed: false
         };
         try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
         return;
@@ -2963,15 +3452,23 @@ function bindInteractiveCanvasEvents() {
   canvas.addEventListener('pointermove', (e) => {
     const { cx, cy } = getCanvasCoords(e.clientX, e.clientY);
     const left = 165, right = 1735;
+    const readoutEl = getCachedEl('cursorReadout');
+
+    if (state.boxZoom) {
+      state.boxZoom.curX = Math.max(left, Math.min(right, cx));
+      scheduleRenderGraph(false);
+      return;
+    }
 
     if (cx >= left && cx <= right) {
       const tt = state.min2Theta + ((cx - left) / (right - left)) * (state.max2Theta - state.min2Theta);
       state.cursor2Theta = tt;
-      const d = 1.5406 / (2 * Math.sin(Math.max(0.01, (tt / 2) * (Math.PI / 180))));
+      const lam = getActiveWavelength();
+      const d = lam / (2 * Math.sin(Math.max(0.01, (tt / 2) * (Math.PI / 180))));
       let intTxt = '';
       if (state.pattern && state.pattern.two_theta && state.pattern.two_theta.length) {
         const xs = state.pattern.two_theta;
-        const ys = state.pattern.intensity;
+        const ys = getActiveDisplayIntensity();
         const idx = Math.min(xs.length - 1, Math.max(0, lowerBound(xs, tt)));
         const bestIdx = idx > 0 && Math.abs(xs[idx - 1] - tt) < Math.abs(xs[idx] - tt) ? idx - 1 : idx;
         state.cursorIntensity = ys[bestIdx];
@@ -2979,19 +3476,23 @@ function bindInteractiveCanvasEvents() {
       } else {
         state.cursorIntensity = null;
       }
-      document.getElementById('cursorReadout').textContent = `2θ: ${tt.toFixed(2)}° | d: ${d.toFixed(3)} Å${intTxt}`;
-      scheduleRenderGraph();
+      if (readoutEl) readoutEl.textContent = `2θ: ${tt.toFixed(2)}° | d: ${d.toFixed(3)} Å${intTxt}`;
+      scheduleRenderGraph(false);
     } else if (state.cursor2Theta !== null) {
       state.cursor2Theta = null;
       state.cursorIntensity = null;
-      document.getElementById('cursorReadout').textContent = '2θ: —';
-      scheduleRenderGraph();
+      if (readoutEl) readoutEl.textContent = '2θ: —';
+      scheduleRenderGraph(false);
     }
 
     if (state.draggingItem) {
       const dx = cx - state.draggingItem.startX;
       const dy = cy - state.draggingItem.startY;
       if (Math.hypot(dx, dy) > 6) {
+        if (!state.draggingItem.snapshotPushed) {
+          pushUndoSnapshot();
+          state.draggingItem.snapshotPushed = true;
+        }
         state.draggingItem.moved = true;
       }
       if (state.draggingItem.moved) {
@@ -3001,19 +3502,19 @@ function bindInteractiveCanvasEvents() {
           state.indexed.peaks[b.index].dy = (state.indexed.peaks[b.index].dy || 0) + dy;
           state.draggingItem.startX = cx;
           state.draggingItem.startY = cy;
-          scheduleRenderGraph();
+          scheduleRenderGraph(true);
         } else if (b.type === 'legend') {
           state.labels.legendOffset.dx += dx;
           state.labels.legendOffset.dy += dy;
           state.draggingItem.startX = cx;
           state.draggingItem.startY = cy;
-          scheduleRenderGraph();
+          scheduleRenderGraph(true);
         } else if (b.type === 'refTag') {
           state.labels.refOffset.dx += dx;
           state.labels.refOffset.dy += dy;
           state.draggingItem.startX = cx;
           state.draggingItem.startY = cy;
-          scheduleRenderGraph();
+          scheduleRenderGraph(true);
         }
       }
       return;
@@ -3039,9 +3540,11 @@ function bindInteractiveCanvasEvents() {
         }
         state.min2Theta = Number(nextMin.toFixed(1));
         state.max2Theta = Number(nextMax.toFixed(1));
-        document.getElementById('min2ThetaInput').value = state.min2Theta;
-        document.getElementById('max2ThetaInput').value = state.max2Theta;
-        scheduleRenderGraph();
+        const minInp = getCachedEl('min2ThetaInput');
+        const maxInp = getCachedEl('max2ThetaInput');
+        if (minInp) minInp.value = state.min2Theta;
+        if (maxInp) maxInp.value = state.max2Theta;
+        scheduleRenderGraph(true);
       }
       return;
     }
@@ -3051,7 +3554,7 @@ function bindInteractiveCanvasEvents() {
       if ((hit ? hit.id : null) !== (state.hoveredBox ? state.hoveredBox.id : null)) {
         state.hoveredBox = hit;
         canvas.style.cursor = hit ? 'pointer' : 'crosshair';
-        scheduleRenderGraph();
+        scheduleRenderGraph(false);
       }
     } else {
       canvas.style.cursor = cx >= left && cx <= right ? 'grab' : 'default';
@@ -3062,12 +3565,40 @@ function bindInteractiveCanvasEvents() {
     if (state.cursor2Theta !== null) {
       state.cursor2Theta = null;
       state.cursorIntensity = null;
-      document.getElementById('cursorReadout').textContent = '2θ: —';
-      scheduleRenderGraph();
+      const readoutEl = getCachedEl('cursorReadout');
+      if (readoutEl) readoutEl.textContent = '2θ: —';
+      scheduleRenderGraph(false);
     }
   });
 
   canvas.addEventListener('pointerup', () => {
+    if (state.boxZoom) {
+      const bz = state.boxZoom;
+      state.boxZoom = null;
+      canvas.style.cursor = state.manualMode ? 'crosshair' : 'grab';
+      const left = 165, right = 1735;
+      if (Math.abs(bz.curX - bz.startX) > 24) {
+        const x1 = Math.min(bz.startX, bz.curX);
+        const x2 = Math.max(bz.startX, bz.curX);
+        const span = state.max2Theta - state.min2Theta;
+        const nextMin = state.min2Theta + ((x1 - left) / (right - left)) * span;
+        const nextMax = state.min2Theta + ((x2 - left) / (right - left)) * span;
+        if (nextMax - nextMin >= 1.5) {
+          state.min2Theta = Number(nextMin.toFixed(2));
+          state.max2Theta = Number(nextMax.toFixed(2));
+          const minInp = getCachedEl('min2ThetaInput');
+          const maxInp = getCachedEl('max2ThetaInput');
+          if (minInp) minInp.value = state.min2Theta;
+          if (maxInp) maxInp.value = state.max2Theta;
+          invalidatePlotCache();
+          renderGraph();
+          return;
+        }
+      }
+      scheduleRenderGraph(false);
+      return;
+    }
+
     if (state.draggingItem) {
       const drag = state.draggingItem;
       state.draggingItem = null;
@@ -3098,14 +3629,25 @@ function bindInteractiveCanvasEvents() {
         });
 
         if (nearIdx >= 0) {
+          pushUndoSnapshot();
           peaks[nearIdx].show_label = true;
           if (!peaks[nearIdx].hkl_str) peaks[nearIdx].hkl_str = '(100)';
           renderHklTable();
+          invalidatePlotCache();
           renderGraph();
           openInlineEditor({ type: 'hkl', index: nearIdx }, pan.relX, pan.relY);
         }
       }
     }
+  });
+
+  // Double-click on empty plot region resets 2theta zoom to full scan range
+  canvas.addEventListener('dblclick', (e) => {
+    const { cx, cy } = getCanvasCoords(e.clientX, e.clientY);
+    const left = 165, right = 1735, top = 65, bottom = 1365;
+    if (cx < left || cx > right || cy < top || cy > bottom) return;
+    if (state.manualMode && findHitBox(cx, cy)) return;
+    document.getElementById('resetZoomBtn').click();
   });
 
   // Mouse wheel zoom on 2theta axis
@@ -3118,19 +3660,21 @@ function bindInteractiveCanvasEvents() {
     const frac = (cx - left) / (right - left);
     const span = Math.max(2, state.max2Theta - state.min2Theta);
     const factor = e.deltaY > 0 ? 1.12 : 0.88;
-    const newSpan = Math.min(100, Math.max(6, span * factor));
+    const newSpan = Math.min(100, Math.max(4, span * factor));
     const center2T = state.min2Theta + frac * span;
     let nextMin = Math.max(5, center2T - frac * newSpan);
     let nextMax = Math.min(120, nextMin + newSpan);
-    if (nextMax - nextMin < 6) {
-      nextMin = Math.max(5, nextMax - 6);
+    if (nextMax - nextMin < 4) {
+      nextMin = Math.max(5, nextMax - 4);
     }
     state.min2Theta = Number(nextMin.toFixed(1));
     state.max2Theta = Number(nextMax.toFixed(1));
 
-    document.getElementById('min2ThetaInput').value = state.min2Theta;
-    document.getElementById('max2ThetaInput').value = state.max2Theta;
-    scheduleRenderGraph();
+    const minInp = getCachedEl('min2ThetaInput');
+    const maxInp = getCachedEl('max2ThetaInput');
+    if (minInp) minInp.value = state.min2Theta;
+    if (maxInp) maxInp.value = state.max2Theta;
+    scheduleRenderGraph(true);
   }, { passive: false });
 
   inlineSave.addEventListener('click', commitInlineEdit);
@@ -3171,6 +3715,7 @@ function commitInlineEdit() {
   const box = state.editingTarget;
   if (!box) return;
   const val = document.getElementById('canvasInlineInput').value.trim();
+  pushUndoSnapshot();
 
   if (box.type === 'hkl' && state.indexed.peaks[box.index]) {
     state.indexed.peaks[box.index].hkl_str = val;
@@ -3191,6 +3736,7 @@ function commitInlineEdit() {
 
   syncLabelInputs();
   closeInlineEditor();
+  invalidatePlotCache();
   renderGraph();
 }
 
@@ -3210,6 +3756,16 @@ async function uploadSingleXrdFile(file) {
     const text = await file.text();
     const ext = file.name.split('.').pop().toLowerCase();
     const color = state.useThemeColor ? '#C21E56' : '#e60000';
+
+    if (ext === 'json') {
+      try {
+        const parsedJson = JSON.parse(text);
+        if (parsedJson && parsedJson.diffracta_session && parsedJson.pattern) {
+          applyLoadedWorkspaceSession(parsedJson, file.name);
+          return;
+        }
+      } catch (_) {}
+    }
 
     if (ext === 'cif') {
       const cifPhase = parseCifClient(text, file.name.replace(/\.cif$/i, ''));
@@ -3244,6 +3800,11 @@ async function uploadSingleXrdFile(file) {
       state.pattern = item;
     }
 
+    invalidateSignalCache();
+    state.undoStack = [];
+    state.redoStack = [];
+    updateUndoRedoButtonsUI();
+
     state.min2Theta = Math.max(5, Math.floor(state.pattern.min_2theta / 5) * 5);
     state.max2Theta = Math.min(120, Math.ceil(state.pattern.max_2theta / 5) * 5);
     document.getElementById('min2ThetaInput').value = state.min2Theta;
@@ -3255,28 +3816,8 @@ async function uploadSingleXrdFile(file) {
     updateViewTabs();
     syncLabelInputs();
 
-    // First identify experimental peaks on the newly uploaded XRD pattern
-    const detected = detectPeaksClient(state.pattern.two_theta, state.pattern.intensity, 5.0);
-    state.indexed = {
-      system: 'Hexagonal',
-      cell: { a: 3.2498, b: 3.2498, c: 5.2066, alpha: 90, beta: 90, gamma: 120 },
-      peaks: detected.map((ep) => ({
-        two_theta: ep.two_theta,
-        two_theta_calc: null,
-        delta_2theta: null,
-        d_obs: ep.d,
-        d_calc: null,
-        fwhm: ep.fwhm || 0.24,
-        intensity: ep.intensity,
-        intensity_raw: ep.intensity_raw,
-        hkl: null,
-        hkl_str: '',
-        indexed: false,
-        show_label: false,
-        dx: 0,
-        dy: 0
-      }))
-    };
+    // First identify experimental peaks on the newly uploaded XRD pattern (respecting active Intensity Limit)
+    populatePeakPoolFromPattern('raw');
 
     // Clear previous scan's matched reference; wait for user to click Auto Match
     state.activeReference = null;
@@ -3290,7 +3831,7 @@ async function uploadSingleXrdFile(file) {
     renderDbResults();
     renderHklTable();
     renderGraph();
-    showToast(`Loaded ${file.name} (${state.pattern.num_points} pts, ${detected.length} peaks)`, 'ok');
+    showToast(`Loaded ${file.name} (${state.pattern.num_points} pts, ${state.indexed.peaks.length} peaks)`, 'ok');
   } catch (err) {
     showToast(err && err.message ? err.message : `Failed to read ${file.name}`, 'err', 3800);
   }
@@ -3364,14 +3905,7 @@ function applyActiveReference(phase, opts = {}) {
   }
   if (state.pattern) {
     const { system, cell } = readUnitCellInputsFromUI();
-    state.indexed = assignMillerIndicesClient(
-      state.pattern.two_theta,
-      state.pattern.intensity,
-      normalized,
-      system,
-      cell,
-      0.55
-    );
+    populatePeakPoolFromPattern('ref', system, cell);
     renderHklTable();
     if (state.viewMode === 'rietveld') {
       runRietveld();
@@ -3647,95 +4181,306 @@ function renderDbResults() {
   container.appendChild(frag);
 }
 
+function readPeakIntensityLimitFromUI() {
+  const el = document.getElementById('peakIntensityLimitInput');
+  if (!el) return state.minPeakIntensity ?? 5;
+  const raw = String(el.value ?? '').trim();
+  if (raw === '') return 0;
+  const val = parseFloat(raw);
+  return Number.isFinite(val) ? Math.max(0, val) : 0;
+}
+
+function updatePeakCountBadgeUI() {
+  const badge = document.getElementById('peakCountBadge');
+  if (!badge) return;
+  const shown = state.indexed && Array.isArray(state.indexed.peaks) ? state.indexed.peaks.length : 0;
+  const total = Array.isArray(state.allIndexedPeaks) ? state.allIndexedPeaks.length : shown;
+  if (shown < total) {
+    badge.textContent = `${shown} / ${total} peaks`;
+  } else {
+    badge.textContent = `${shown} peak${shown === 1 ? '' : 's'}`;
+  }
+}
+
+function applyPeakIntensityFilter() {
+  const minInt = Math.max(0, Number(state.minPeakIntensity) || 0);
+  const pool = Array.isArray(state.allIndexedPeaks) ? state.allIndexedPeaks : [];
+  state.highlightedPeakIdx = -1;
+  state.indexed.peaks = pool.filter((pk) => Number(pk.intensity ?? 0) >= minInt);
+  updatePeakCountBadgeUI();
+}
+
+function buildUnindexedPeakObjects(detectedList) {
+  return (detectedList || []).map((ep) => ({
+    two_theta: ep.two_theta,
+    two_theta_calc: null,
+    delta_2theta: null,
+    d_obs: ep.d,
+    d_calc: null,
+    fwhm: ep.fwhm || 0.24,
+    intensity: ep.intensity,
+    intensity_raw: ep.intensity_raw,
+    hkl: null,
+    hkl_str: '',
+    indexed: false,
+    show_label: false,
+    dx: 0,
+    dy: 0
+  }));
+}
+
+function populatePeakPoolFromPattern(mode = 'ref', customSys = null, customCell = null) {
+  if (!state.pattern) return;
+  state.minPeakIntensity = readPeakIntensityLimitFromUI();
+  state.deletedPeakPositions = [];
+  state.peaksIndexedMode = mode;
+
+  if (mode === 'raw') {
+    const floor = Math.max(1.0, Math.min(5.0, state.minPeakIntensity));
+    const detected = detectPeaksClient(state.pattern.two_theta, state.pattern.intensity, floor);
+    state.detectedPeakFloor = floor;
+    state.indexed = {
+      system: 'Hexagonal',
+      cell: { a: 3.2498, b: 3.2498, c: 5.2066, alpha: 90, beta: 90, gamma: 120 },
+      peaks: []
+    };
+    state.allIndexedPeaks = buildUnindexedPeakObjects(detected);
+    applyPeakIntensityFilter();
+    return;
+  }
+
+  const floor = Math.max(1.0, Math.min(5.5, state.minPeakIntensity));
+  const refPhase = mode === 'ref' ? state.activeReference : null;
+  const sys = customSys || (refPhase && refPhase.system) || 'Hexagonal';
+  const cell = customCell || (refPhase && refPhase.cell) || {
+    a: 3.2498, b: 3.2498, c: 5.2066, alpha: 90, beta: 90, gamma: 120
+  };
+  const fullRes = assignMillerIndicesClient(
+    state.pattern.two_theta,
+    state.pattern.intensity,
+    refPhase,
+    sys,
+    cell,
+    0.55,
+    null,
+    floor
+  );
+  state.detectedPeakFloor = floor;
+  state.indexed = {
+    system: fullRes.system,
+    cell: fullRes.cell,
+    peaks: []
+  };
+  state.allIndexedPeaks = fullRes.peaks;
+  applyPeakIntensityFilter();
+}
+
+function ensurePeakPoolForCurrentLimit() {
+  if (!state.pattern) return;
+  const targetFloor = Math.max(1.0, state.minPeakIntensity);
+  if (targetFloor >= (state.detectedPeakFloor || 5.5) - 1e-6) return;
+
+  let freshPeaks = [];
+  if (state.peaksIndexedMode === 'raw') {
+    const detected = detectPeaksClient(state.pattern.two_theta, state.pattern.intensity, targetFloor);
+    freshPeaks = buildUnindexedPeakObjects(detected);
+  } else {
+    const { system, cell } = readUnitCellInputsFromUI();
+    const refPhase = state.peaksIndexedMode === 'ref' ? state.activeReference : null;
+    const fullRes = assignMillerIndicesClient(
+      state.pattern.two_theta,
+      state.pattern.intensity,
+      refPhase,
+      system,
+      cell,
+      0.55,
+      null,
+      targetFloor
+    );
+    freshPeaks = fullRes.peaks;
+  }
+
+  const existing = Array.isArray(state.allIndexedPeaks) ? state.allIndexedPeaks : [];
+  const deleted = Array.isArray(state.deletedPeakPositions) ? state.deletedPeakPositions : [];
+  for (const cand of freshPeaks) {
+    const alreadyExists = existing.some((ep) => Math.abs(ep.two_theta - cand.two_theta) <= 0.18);
+    const wasDeleted = deleted.some((del2T) => Math.abs(del2T - cand.two_theta) <= 0.15);
+    if (!alreadyExists && !wasDeleted) {
+      existing.push(cand);
+    }
+  }
+  existing.sort((a, b) => a.two_theta - b.two_theta);
+  state.allIndexedPeaks = existing;
+  state.detectedPeakFloor = targetFloor;
+}
+
 function runIndexPeaks(useReference = true) {
   if (!state.pattern) return;
   const { system, cell } = readUnitCellInputsFromUI();
-
-  state.indexed = assignMillerIndicesClient(
-    state.pattern.two_theta,
-    state.pattern.intensity,
-    useReference ? state.activeReference : null,
-    system,
-    cell,
-    0.55
-  );
+  populatePeakPoolFromPattern(useReference && state.activeReference ? 'ref' : 'cell', system, cell);
   renderHklTable();
   renderGraph();
+}
+
+function updateScherrerQuickSummary() {
+  const el = document.getElementById('scherrerQuickSummary');
+  if (!el) return;
+  const peaks = (state.indexed && state.indexed.peaks) || [];
+  if (!peaks.length) {
+    el.innerHTML = '<span>Scherrer D ≈ <strong>—</strong></span><span>Mean FWHM: <strong>—</strong></span>';
+    return;
+  }
+  const lam = getActiveWavelength(); // Å
+  const instFwhm = 0.08;
+  let dSum = 0;
+  let fwhmSum = 0;
+  let count = 0;
+  for (const pk of peaks) {
+    const fwhm = Number(pk.fwhm) || 0.24;
+    const thRad = ((Number(pk.two_theta) || 35) * Math.PI) / 360;
+    const cosTh = Math.cos(thRad);
+    if (cosTh > 0.1) {
+      const betaDeg = Math.sqrt(Math.max(fwhm * fwhm - instFwhm * instFwhm, 0.02 * 0.02));
+      const betaRad = (betaDeg * Math.PI) / 180;
+      const sizeNm = (0.9 * lam) / (betaRad * cosTh) / 10.0; // Å -> nm
+      dSum += sizeNm;
+      fwhmSum += fwhm;
+      count++;
+    }
+  }
+  if (!count) {
+    el.innerHTML = '<span>Scherrer D ≈ <strong>—</strong></span><span>Mean FWHM: <strong>—</strong></span>';
+    return;
+  }
+  const meanD = dSum / count;
+  const meanFwhm = fwhmSum / count;
+  el.innerHTML = `<span>Scherrer D ≈ <strong>${meanD.toFixed(1)} nm</strong></span><span>Mean FWHM: <strong>${meanFwhm.toFixed(3)}°</strong></span>`;
+}
+
+function bindHklTableDelegation() {
+  const tbody = document.getElementById('hklTableBody');
+  if (!tbody || tbody.dataset.delegated === '1') return;
+  tbody.dataset.delegated = '1';
+
+  tbody.addEventListener('pointerover', (e) => {
+    const tr = e.target.closest('tr[data-row-idx]');
+    if (!tr) return;
+    const idx = parseInt(tr.dataset.rowIdx, 10);
+    if (Number.isFinite(idx) && state.highlightedPeakIdx !== idx) {
+      const prev = tbody.querySelector('tr.row-highlight');
+      if (prev) prev.classList.remove('row-highlight');
+      state.highlightedPeakIdx = idx;
+      tr.classList.add('row-highlight');
+      scheduleRenderGraph(false);
+    }
+  });
+
+  tbody.addEventListener('pointerleave', () => {
+    if (state.highlightedPeakIdx !== -1) {
+      const prev = tbody.querySelector('tr.row-highlight');
+      if (prev) prev.classList.remove('row-highlight');
+      state.highlightedPeakIdx = -1;
+      scheduleRenderGraph(false);
+    }
+  });
+
+  tbody.addEventListener('change', (e) => {
+    const cb = e.target.closest('[data-hkl-toggle]');
+    if (!cb) return;
+    const i = parseInt(cb.dataset.hklToggle, 10);
+    if (!state.indexed.peaks[i]) return;
+    pushUndoSnapshot();
+    state.indexed.peaks[i].show_label = cb.checked;
+    invalidatePlotCache();
+    renderGraph();
+  });
+
+  tbody.addEventListener('input', (e) => {
+    const posInp = e.target.closest('[data-pos-edit]');
+    if (posInp) {
+      const i = parseInt(posInp.dataset.posEdit, 10);
+      if (!state.indexed.peaks[i]) return;
+      const lam = getActiveWavelength();
+      const tt = Math.max(2.0, Math.min(140.0, parseFloat(posInp.value) || 30.0));
+      state.indexed.peaks[i].two_theta = tt;
+      state.indexed.peaks[i].d_obs = Number((lam / (2 * Math.sin((tt / 2) * (Math.PI / 180)))).toFixed(4));
+      const dCell = posInp.closest('tr')?.querySelector('.peak-d-cell');
+      if (dCell) dCell.textContent = state.indexed.peaks[i].d_obs.toFixed(3);
+      updateScherrerQuickSummary();
+      scheduleRenderGraph(true);
+      return;
+    }
+    const hklInp = e.target.closest('[data-hkl-edit]');
+    if (hklInp) {
+      const i = parseInt(hklInp.dataset.hklEdit, 10);
+      if (!state.indexed.peaks[i]) return;
+      state.indexed.peaks[i].hkl_str = hklInp.value;
+      state.indexed.peaks[i].show_label = Boolean(hklInp.value.trim());
+      scheduleRenderGraph(true);
+    }
+  });
+
+  tbody.addEventListener('click', (e) => {
+    const delBtn = e.target.closest('[data-hkl-del]');
+    if (!delBtn) return;
+    const i = parseInt(delBtn.dataset.hklDel, 10);
+    const removed = state.indexed.peaks[i];
+    if (!removed) return;
+    pushUndoSnapshot();
+    if (state.highlightedPeakIdx === i) state.highlightedPeakIdx = -1;
+    state.indexed.peaks.splice(i, 1);
+    if (Array.isArray(state.allIndexedPeaks)) {
+      const poolIdx = state.allIndexedPeaks.indexOf(removed);
+      if (poolIdx >= 0) state.allIndexedPeaks.splice(poolIdx, 1);
+    }
+    if (Array.isArray(state.deletedPeakPositions)) {
+      state.deletedPeakPositions.push(removed.two_theta);
+    }
+    renderHklTable();
+    invalidatePlotCache();
+    renderGraph();
+  });
 }
 
 function renderHklTable() {
   const tbody = document.getElementById('hklTableBody');
   tbody.innerHTML = '';
   const peaks = (state.indexed && state.indexed.peaks) || [];
+  updatePeakCountBadgeUI();
+  updateScherrerQuickSummary();
+
+  if (!peaks.length) {
+    const emptyTr = document.createElement('tr');
+    emptyTr.className = 'empty-peaks-row';
+    const limitTxt = Number(state.minPeakIntensity) > 0
+      ? `No peaks with I (%) ≥ ${Number(state.minPeakIntensity)}%`
+      : 'No peaks in list';
+    emptyTr.innerHTML = `<td colspan="6">${escapeHtml(limitTxt)}</td>`;
+    tbody.appendChild(emptyTr);
+    return;
+  }
+
   const frag = document.createDocumentFragment();
   peaks.forEach((pk, idx) => {
     const tr = document.createElement('tr');
+    tr.dataset.rowIdx = String(idx);
     if (state.highlightedPeakIdx === idx) tr.classList.add('row-highlight');
+    const intDisplay = pk.intensity >= 99.95 ? '100' : pk.intensity.toFixed(1);
     tr.innerHTML = `
       <td><input type="checkbox" data-hkl-toggle="${idx}" ${pk.show_label ? 'checked' : ''} aria-label="Show peak ${idx + 1} label" /></td>
       <td><input type="number" step="0.01" class="pos-input" data-pos-edit="${idx}" value="${pk.two_theta.toFixed(2)}" aria-label="Peak ${idx + 1} 2theta" /></td>
-      <td>${pk.d_obs.toFixed(3)}</td>
-      <td>${pk.intensity.toFixed(0)}</td>
+      <td class="peak-d-cell">${pk.d_obs.toFixed(3)}</td>
+      <td>${intDisplay}</td>
       <td><input type="text" class="hkl-input" data-hkl-edit="${idx}" value="${escapeHtml(pk.hkl_str || '')}" aria-label="Peak ${idx + 1} Miller index" /></td>
       <td><button class="icon-btn" data-hkl-del="${idx}" title="Delete">×</button></td>
     `;
-    tr.addEventListener('pointerenter', () => {
-      if (state.highlightedPeakIdx !== idx) {
-        state.highlightedPeakIdx = idx;
-        tr.classList.add('row-highlight');
-        scheduleRenderGraph();
-      }
-    });
-    tr.addEventListener('pointerleave', () => {
-      if (state.highlightedPeakIdx === idx) {
-        state.highlightedPeakIdx = -1;
-        tr.classList.remove('row-highlight');
-        scheduleRenderGraph();
-      }
-    });
     frag.appendChild(tr);
   });
   tbody.appendChild(frag);
-
-  tbody.querySelectorAll('[data-hkl-toggle]').forEach((cb) => {
-    cb.addEventListener('change', (e) => {
-      const i = parseInt(e.target.dataset.hklToggle, 10);
-      state.indexed.peaks[i].show_label = e.target.checked;
-      renderGraph();
-    });
-  });
-
-  tbody.querySelectorAll('[data-pos-edit]').forEach((inp) => {
-    inp.addEventListener('input', (e) => {
-      const i = parseInt(e.target.dataset.posEdit, 10);
-      const tt = Math.max(2.0, Math.min(140.0, parseFloat(e.target.value) || 30.0));
-      state.indexed.peaks[i].two_theta = tt;
-      state.indexed.peaks[i].d_obs = Number((1.5406 / (2 * Math.sin((tt / 2) * (Math.PI / 180)))).toFixed(4));
-      scheduleRenderGraph();
-    });
-  });
-
-  tbody.querySelectorAll('[data-hkl-edit]').forEach((inp) => {
-    inp.addEventListener('input', (e) => {
-      const i = parseInt(e.target.dataset.hklEdit, 10);
-      state.indexed.peaks[i].hkl_str = e.target.value;
-      state.indexed.peaks[i].show_label = Boolean(e.target.value.trim());
-      scheduleRenderGraph();
-    });
-  });
-
-  tbody.querySelectorAll('[data-hkl-del]').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
-      const i = parseInt(e.target.dataset.hklDel, 10);
-      if (state.highlightedPeakIdx === i) state.highlightedPeakIdx = -1;
-      state.indexed.peaks.splice(i, 1);
-      renderHklTable();
-      renderGraph();
-    });
-  });
 }
 
 async function computeRietveldBestAvailable(refPhase) {
+  const lam = getActiveWavelength();
   if (state.backendAvailable) {
     try {
       const resp = await fetch('/api/rietveld', {
@@ -3745,7 +4490,7 @@ async function computeRietveldBestAvailable(refPhase) {
           two_theta: state.pattern.two_theta,
           intensity: state.pattern.intensity,
           phase: refPhase,
-          wavelength: 1.540598
+          wavelength: lam
         })
       });
       if (resp.ok) {
@@ -3755,7 +4500,8 @@ async function computeRietveldBestAvailable(refPhase) {
       // Fall back to client-side engine seamlessly
     }
   }
-  return runRietveldClient(state.pattern.two_theta, state.pattern.intensity, refPhase, 1.540598);
+  await nextPaintFrame();
+  return runRietveldClient(state.pattern.two_theta, state.pattern.intensity, refPhase, lam);
 }
 
 async function runRietveld() {
@@ -3774,7 +4520,9 @@ async function runRietveld() {
     updateRietveldStatsUI(state.rietveld.metrics);
     state.viewMode = 'rietveld';
     updateViewTabs();
+    invalidatePlotCache();
     renderGraph();
+    showToast(`Rietveld converged — Rwp = ${Number(state.rietveld.metrics.rwp).toFixed(2)}%, χ² = ${Number(state.rietveld.metrics.chi2).toFixed(2)}`, 'ok', 2600);
   } finally {
     if (btn) {
       btn.disabled = false;
@@ -3802,12 +4550,128 @@ function updateRietveldStatsUI(m) {
 /* =========================================================================
    SINGLE-PATTERN PUBLICATION GRAPH RENDERER (300 DPI + MANUAL INTERACTION)
    ========================================================================= */
-function renderGraph(targetCanvas = null, forceMode = null, suppressOverlays = false) {
-  const canvas = targetCanvas || document.getElementById('xrdCanvas');
+function ensureBasePlotCanvas(W, H) {
+  if (!basePlotCanvas) {
+    basePlotCanvas = document.createElement('canvas');
+  }
+  if (basePlotCanvas.width !== W || basePlotCanvas.height !== H) {
+    basePlotCanvas.width = W;
+    basePlotCanvas.height = H;
+    basePlotDirty = true;
+  }
+  return basePlotCanvas;
+}
+
+function drawInteractiveOverlays(ctx, W, H) {
+  const left = 165;
+  const right = 1735;
+  const top = 65;
+  const bottom = 1365;
+  const plotW = right - left;
+  const plotH = bottom - top;
+  const minX = state.min2Theta;
+  const maxX = state.max2Theta;
+  const spanX = Math.max(maxX - minX, 1);
+  const xToPx = (tt) => left + ((tt - minX) / spanX) * plotW;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left, top, plotW, plotH);
+  ctx.clip();
+
+  // Interactive peak marker when hovering a row in the Miller Indices table
+  if (
+    state.viewMode === 'pattern' &&
+    state.highlightedPeakIdx >= 0 &&
+    state.indexed &&
+    state.indexed.peaks[state.highlightedPeakIdx]
+  ) {
+    const hpk = state.indexed.peaks[state.highlightedPeakIdx];
+    if (hpk.two_theta >= minX && hpk.two_theta <= maxX) {
+      const hpx = xToPx(hpk.two_theta);
+      ctx.strokeStyle = 'rgba(194, 30, 86, 0.62)';
+      ctx.lineWidth = 3.0;
+      ctx.setLineDash([10, 8]);
+      ctx.beginPath();
+      ctx.moveTo(hpx, top);
+      ctx.lineTo(hpx, bottom);
+      ctx.stroke();
+    }
+  }
+
+  // Subtle live cursor vertical guide (suppressed on PNG/SVG/Report export)
+  if (state.cursor2Theta !== null && state.cursor2Theta >= minX && state.cursor2Theta <= maxX) {
+    const cpx = xToPx(state.cursor2Theta);
+    ctx.strokeStyle = 'rgba(24, 36, 30, 0.24)';
+    ctx.lineWidth = 2.0;
+    ctx.setLineDash([6, 6]);
+    ctx.beginPath();
+    ctx.moveTo(cpx, top);
+    ctx.lineTo(cpx, bottom);
+    ctx.stroke();
+  }
+
+  // Shift+Drag 2theta Box-Zoom Selection Overlay
+  if (state.boxZoom) {
+    const x1 = Math.min(state.boxZoom.startX, state.boxZoom.curX);
+    const x2 = Math.max(state.boxZoom.startX, state.boxZoom.curX);
+    if (x2 - x1 > 4) {
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(194, 30, 86, 0.14)';
+      ctx.fillRect(x1, top, x2 - x1, plotH);
+      ctx.strokeStyle = '#C21E56';
+      ctx.lineWidth = 3.0;
+      ctx.strokeRect(x1, top, x2 - x1, plotH);
+
+      const tt1 = minX + ((x1 - left) / plotW) * spanX;
+      const tt2 = minX + ((x2 - left) / plotW) * spanX;
+      const label = `${tt1.toFixed(1)}° – ${tt2.toFixed(1)}°`;
+      ctx.font = 'bold 28px "Helvetica Neue", Helvetica, Arial, sans-serif';
+      const tw = ctx.measureText(label).width + 24;
+      const bx = Math.max(left + 8, Math.min(right - tw - 8, (x1 + x2) / 2 - tw / 2));
+      ctx.fillStyle = '#18241E';
+      ctx.fillRect(bx, top + 16, tw, 40);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, bx + tw / 2, top + 36);
+    }
+  }
+  ctx.restore();
+
+  // Highlight Hovered Interactive Element in Manual Mode
+  if (state.manualMode && state.hoveredBox) {
+    const b = state.hoveredBox;
+    ctx.save();
+    ctx.strokeStyle = '#C21E56';
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([8, 6]);
+    ctx.strokeRect(b.x, b.y, b.w, b.h);
+    ctx.restore();
+  }
+}
+
+function renderOverlaysOnly() {
+  const canvas = getCachedEl('xrdCanvas');
+  if (!canvas) return;
+  if (basePlotDirty || !basePlotCanvas) {
+    renderGraph();
+    return;
+  }
   const ctx = canvas.getContext('2d');
+  ctx.drawImage(basePlotCanvas, 0, 0);
+  drawInteractiveOverlays(ctx, canvas.width, canvas.height);
+}
+
+function renderGraph(targetCanvas = null, forceMode = null, suppressOverlays = false) {
+  const canvas = targetCanvas || getCachedEl('xrdCanvas');
   const W = canvas.width;   // 1800 px (6.0 in @ 300 DPI)
   const H = canvas.height;  // 1575 px (5.25 in @ 300 DPI)
   const mode = forceMode || state.viewMode;
+
+  const isMainInteractive = !targetCanvas && !suppressOverlays;
+  const drawTarget = isMainInteractive ? ensureBasePlotCanvas(W, H) : canvas;
+  const ctx = drawTarget.getContext('2d');
 
   if (!targetCanvas) {
     state.hitBoxes = [];
@@ -3821,11 +4685,18 @@ function renderGraph(targetCanvas = null, forceMode = null, suppressOverlays = f
   ctx.fillRect(0, 0, W, H);
 
   if (mode === 'rietveld' && state.rietveld) {
-    drawRietveldPlot(ctx, W, H, !targetCanvas && !suppressOverlays);
+    drawRietveldPlot(ctx, W, H, isMainInteractive);
   } else {
-    drawSinglePatternPlot(ctx, W, H, !targetCanvas && !suppressOverlays);
+    drawSinglePatternPlot(ctx, W, H, isMainInteractive);
   }
   ctx.restore();
+
+  if (isMainInteractive) {
+    basePlotDirty = false;
+    const mainCtx = canvas.getContext('2d');
+    mainCtx.drawImage(drawTarget, 0, 0);
+    drawInteractiveOverlays(mainCtx, W, H);
+  }
 }
 
 function drawSinglePatternPlot(ctx, W, H, registerInteractive = true) {
@@ -3841,7 +4712,7 @@ function drawSinglePatternPlot(ctx, W, H, registerInteractive = true) {
   const spanX = Math.max(maxX - minX, 1);
   const xToPx = (tt) => left + ((tt - minX) / spanX) * plotW;
 
-  // 1. Draw JCPDS Reference Pattern Stick Bars at Bottom of Box
+  // 1. Draw JCPDS Reference Pattern Stick Bars at Bottom of Box (single batched stroke!)
   const stickZoneH = 220;
   if (state.activeReference && Array.isArray(state.activeReference.peaks) && state.activeReference.peaks.length) {
     ctx.save();
@@ -3860,22 +4731,19 @@ function drawSinglePatternPlot(ctx, W, H, registerInteractive = true) {
     }
     const intScale = maxRefInt > 0 ? maxRefInt : 100;
 
+    ctx.beginPath();
+    const lam = getActiveWavelength();
     state.activeReference.peaks.forEach((pk) => {
-      let tt = Number(pk.two_theta);
-      if ((!Number.isFinite(tt) || tt <= 0) && Number(pk.d) > 0) {
-        const sTh = 1.5406 / (2 * Number(pk.d));
-        if (sTh > 0 && sTh < 0.998) tt = (2 * Math.asin(sTh) * 180) / Math.PI;
-      }
+      const tt = refPeakTwoThetaForWavelength(pk, lam);
       if (Number.isFinite(tt) && tt >= minX && tt <= maxX) {
         const px = xToPx(tt);
         const relInt = Math.max(2, Math.min(100, (Number(pk.intensity || 10) / intScale) * 100));
         const barH = (relInt / 100) * (stickZoneH - 20);
-        ctx.beginPath();
         ctx.moveTo(px, bottom);
         ctx.lineTo(px, bottom - barH);
-        ctx.stroke();
       }
     });
+    ctx.stroke();
     ctx.restore();
   }
 
@@ -3914,7 +4782,8 @@ function drawSinglePatternPlot(ctx, W, H, registerInteractive = true) {
     const baseLineY = bottom - stickZoneH - 45;
     const peakAmpH = baseLineY - (top + 225);
     const xs = state.pattern.two_theta;
-    const ys = state.pattern.intensity;
+    const ys = getActiveDisplayIntensity();
+    const scaleMode = state.intensityScale || 'linear';
 
     const visStart = Math.max(0, lowerBound(xs, minX) - 1);
     const visEnd = Math.min(xs.length, upperBound(xs, maxX) + 1);
@@ -3928,7 +4797,6 @@ function drawSinglePatternPlot(ctx, W, H, registerInteractive = true) {
       }
     }
     if (!Number.isFinite(minVal)) minVal = 0;
-    const rangeY = Math.max(maxVal - minVal, 1e-3);
 
     ctx.save();
     ctx.beginPath();
@@ -3945,7 +4813,7 @@ function drawSinglePatternPlot(ctx, W, H, registerInteractive = true) {
       let started = false;
       for (let i = visStart; i < visEnd; i++) {
         const px = xToPx(xs[i]);
-        const normY = (ys[i] - minVal) / rangeY;
+        const normY = normalizeIntensityForScale(ys[i], minVal, maxVal, scaleMode);
         const py = baseLineY - normY * peakAmpH;
         if (!started) {
           ctx.moveTo(px, py);
@@ -3977,7 +4845,8 @@ function drawSinglePatternPlot(ctx, W, H, registerInteractive = true) {
       for (let i = visStart; i < visEnd; i++) {
         const px = xToPx(xs[i]);
         const b = Math.floor(px - left);
-        const py = baseLineY - ((ys[i] - minVal) / rangeY) * peakAmpH;
+        const normY = normalizeIntensityForScale(ys[i], minVal, maxVal, scaleMode);
+        const py = baseLineY - normY * peakAmpH;
         if (b !== curBucket) {
           flushBucket();
           curBucket = b;
@@ -3995,37 +4864,6 @@ function drawSinglePatternPlot(ctx, W, H, registerInteractive = true) {
       flushBucket();
     }
     ctx.stroke();
-
-    // Interactive peak marker when hovering a row in the Miller Indices table
-    if (registerInteractive && state.highlightedPeakIdx >= 0 && state.indexed && state.indexed.peaks[state.highlightedPeakIdx]) {
-      const hpk = state.indexed.peaks[state.highlightedPeakIdx];
-      if (hpk.two_theta >= minX && hpk.two_theta <= maxX) {
-        const hpx = xToPx(hpk.two_theta);
-        ctx.save();
-        ctx.strokeStyle = 'rgba(194, 30, 86, 0.55)';
-        ctx.lineWidth = 3.0;
-        ctx.setLineDash([10, 8]);
-        ctx.beginPath();
-        ctx.moveTo(hpx, top);
-        ctx.lineTo(hpx, bottom);
-        ctx.stroke();
-        ctx.restore();
-      }
-    }
-
-    // Subtle live cursor vertical guide (suppressed on PNG/Report export)
-    if (registerInteractive && state.cursor2Theta !== null && state.cursor2Theta >= minX && state.cursor2Theta <= maxX) {
-      const cpx = xToPx(state.cursor2Theta);
-      ctx.save();
-      ctx.strokeStyle = 'rgba(24, 36, 30, 0.22)';
-      ctx.lineWidth = 2.0;
-      ctx.setLineDash([6, 6]);
-      ctx.beginPath();
-      ctx.moveTo(cpx, top);
-      ctx.lineTo(cpx, bottom);
-      ctx.stroke();
-      ctx.restore();
-    }
 
     ctx.restore();
 
@@ -4062,6 +4900,22 @@ function drawSinglePatternPlot(ctx, W, H, registerInteractive = true) {
       }
     }
 
+    // Subtle scale/processing annotation in top-left below legend when non-default
+    const activeFlags = [];
+    if (scaleMode === 'sqrt') activeFlags.push('√I scale');
+    else if (scaleMode === 'log') activeFlags.push('Log₁₀ scale');
+    if (state.smoothWindow >= 5) activeFlags.push(`SG-${state.smoothWindow}`);
+    if (state.subtractBg) activeFlags.push('BG Sub');
+    if (Math.abs(getActiveWavelength() - 1.5406) > 1e-4) activeFlags.push(getWavelengthLabel());
+    if (activeFlags.length) {
+      ctx.save();
+      ctx.fillStyle = '#4A5550';
+      ctx.font = 'italic 28px "Times New Roman", Times, serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(activeFlags.join(' • '), legX, legY + 42);
+      ctx.restore();
+    }
+
     // 4. Draw Vertical (hkl) Miller Indices above Peaks
     if (state.showHkl && state.indexed && state.indexed.peaks) {
       ctx.fillStyle = '#000000';
@@ -4076,7 +4930,7 @@ function drawSinglePatternPlot(ctx, W, H, registerInteractive = true) {
         const wHi = upperBound(xs, pk.two_theta + 0.45);
         for (let i = wLo; i < wHi; i++) {
           const tt = xs[i];
-          const normY = (ys[i] - minVal) / rangeY;
+          const normY = normalizeIntensityForScale(ys[i], minVal, maxVal, scaleMode);
           const py = baseLineY - normY * peakAmpH;
           if (py < bestY) {
             bestY = py;
@@ -4166,17 +5020,6 @@ function drawSinglePatternPlot(ctx, W, H, registerInteractive = true) {
 
   // 6. Draw 4-Sided Publication Frame & Editable Axis Labels
   drawPublicationAxes(ctx, left, right, top, bottom, minX, maxX, registerInteractive);
-
-  // 6. Highlight Hovered Interactive Element in Manual Mode
-  if (registerInteractive && state.manualMode && state.hoveredBox) {
-    const b = state.hoveredBox;
-    ctx.save();
-    ctx.strokeStyle = '#C21E56';
-    ctx.lineWidth = 2.5;
-    ctx.setLineDash([8, 6]);
-    ctx.strokeRect(b.x, b.y, b.w, b.h);
-    ctx.restore();
-  }
 }
 
 function drawFormattedTraceLabel(ctx, text, x, y, color = '#000000') {
@@ -4351,18 +5194,19 @@ function drawRietveldPlot(ctx, W, H, registerInteractive = true) {
   ctx.rect(left, top, plotW, plotH);
   ctx.clip();
 
-  // Yobs dots (adaptive stride for dense scans)
+  // Yobs dots (single batched Canvas 2D path — 10x faster than per-dot fill)
   const obsStride = Math.max(2, Math.ceil((visEnd - visStart) / 900));
   ctx.fillStyle = '#18241E';
+  ctx.beginPath();
   for (let i = visStart; i < visEnd; i += obsStride) {
     const tt = xs[i];
     if (tt < minX || tt > maxX) continue;
     const px = xToPx(tt);
     const py = mainBaseY - (yObs[i] / maxY) * mainHeight;
-    ctx.beginPath();
+    ctx.moveTo(px + 3.2, py);
     ctx.arc(px, py, 3.2, 0, Math.PI * 2);
-    ctx.fill();
   }
+  ctx.fill();
 
   // Ycalc solid curve
   const calcStride = Math.max(1, Math.floor((visEnd - visStart) / 2400));
@@ -4382,20 +5226,20 @@ function drawRietveldPlot(ctx, W, H, registerInteractive = true) {
   }
   ctx.stroke();
 
-  // Bragg ticks
+  // Bragg ticks (single batched stroke)
   const tickTop = mainBaseY + 28;
   const tickBot = mainBaseY + 68;
   ctx.strokeStyle = '#006b1b';
   ctx.lineWidth = 3.5;
+  ctx.beginPath();
   (r.bragg_ticks || []).forEach((tk) => {
     if (tk.two_theta >= minX && tk.two_theta <= maxX) {
       const px = xToPx(tk.two_theta);
-      ctx.beginPath();
       ctx.moveTo(px, tickTop);
       ctx.lineTo(px, tickBot);
-      ctx.stroke();
     }
   });
+  ctx.stroke();
 
   // Difference curve (Yobs - Ycalc)
   ctx.strokeStyle = '#0018c4';
@@ -4484,16 +5328,17 @@ async function generateFullReport() {
   }
 
   try {
-    // 2. Run automated Miller Index Assignment (while preserving manual (hkl) edits if already indexed)
-    if (!state.indexed || !state.indexed.peaks || state.indexed.peaks.length === 0) {
-      state.indexed = assignMillerIndicesClient(
-        state.pattern.two_theta,
-        state.pattern.intensity,
-        ref,
-        ref.system,
-        ref.cell,
-        0.55
-      );
+    // 2. Run automated Miller Index Assignment (while preserving manual (hkl) edits & Intensity Limit)
+    if (
+      !state.indexed ||
+      !Array.isArray(state.allIndexedPeaks) ||
+      state.allIndexedPeaks.length === 0 ||
+      state.peaksIndexedMode === 'raw'
+    ) {
+      const prevRef = state.activeReference;
+      state.activeReference = ref;
+      populatePeakPoolFromPattern('ref', ref.system, ref.cell);
+      state.activeReference = prevRef;
       renderHklTable();
     }
 
@@ -4536,7 +5381,7 @@ async function generateFullReport() {
     <div class="report-header">
       <div>
         <div class="report-title" contenteditable="true">${sampleTitle} — X-Ray Diffraction Report</div>
-        <div class="report-meta">Radiation: Cu Kα₁,₂ (λ₁ = 1.5406 Å) • Range: ${state.min2Theta}°–${state.max2Theta}° 2θ • Points: ${state.pattern.num_points}</div>
+        <div class="report-meta">Radiation: ${escapeHtml(getWavelengthLabel())} • Range: ${state.min2Theta}°–${state.max2Theta}° 2θ • Points: ${state.pattern.num_points}</div>
       </div>
       <div class="report-meta">Date: ${dateStr}</div>
     </div>
@@ -4751,6 +5596,361 @@ function download300DpiPng() {
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
   renderGraph();
+  showToast('Exported 300 DPI publication PNG', 'ok', 2000);
+}
+
+/* =========================================================================
+   PUBLICATION VECTOR SVG EXPORT (1800x1575 ViewBox — Illustrator/Journal)
+   ========================================================================= */
+function buildPublicationSvgString(forceMode = null) {
+  const W = 1800;
+  const H = 1575;
+  const left = 165;
+  const right = 1735;
+  const top = 65;
+  const bottom = 1365;
+  const plotW = right - left;
+  const plotH = bottom - top;
+  const minX = state.min2Theta;
+  const maxX = state.max2Theta;
+  const spanX = Math.max(maxX - minX, 1);
+  const xToPx = (tt) => left + ((tt - minX) / spanX) * plotW;
+  const mode = forceMode || state.viewMode;
+  const parts = [];
+
+  parts.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">`);
+  parts.push(`<defs><clipPath id="plotClip"><rect x="${left}" y="${top}" width="${plotW}" height="${plotH}"/></clipPath></defs>`);
+  parts.push(`<rect width="${W}" height="${H}" fill="#FFFFFF"/>`);
+
+  if (mode === 'rietveld' && state.rietveld) {
+    const r = state.rietveld;
+    const xs = r.two_theta;
+    const yObs = r.y_obs;
+    const yCalc = r.y_calc;
+    const yDiff = r.y_diff;
+    const visStart = Math.max(0, lowerBound(xs, minX) - 1);
+    const visEnd = Math.min(xs.length, upperBound(xs, maxX) + 1);
+    let maxY = 1e-6;
+    let maxDiff = 1e-6;
+    for (let i = visStart; i < visEnd; i++) {
+      if (xs[i] >= minX && xs[i] <= maxX) {
+        if (yObs[i] > maxY) maxY = yObs[i];
+        if (yCalc[i] > maxY) maxY = yCalc[i];
+        if (Math.abs(yDiff[i]) > maxDiff) maxDiff = Math.abs(yDiff[i]);
+      }
+    }
+    const mainBaseY = bottom - 310;
+    const mainHeight = mainBaseY - (top + 140);
+    const diffZeroY = bottom - 115;
+    const diffScale = 85 / Math.max(maxDiff, 1e-6);
+
+    parts.push(`<g clip-path="url(#plotClip)">`);
+    const obsStride = Math.max(2, Math.ceil((visEnd - visStart) / 700));
+    const obsCircles = [];
+    for (let i = visStart; i < visEnd; i += obsStride) {
+      if (xs[i] < minX || xs[i] > maxX) continue;
+      obsCircles.push(`<circle cx="${xToPx(xs[i]).toFixed(1)}" cy="${(mainBaseY - (yObs[i] / maxY) * mainHeight).toFixed(1)}" r="3.2" fill="#18241E"/>`);
+    }
+    parts.push(obsCircles.join(''));
+
+    const calcStride = Math.max(1, Math.floor((visEnd - visStart) / 2200));
+    const calcPts = [];
+    const diffPts = [];
+    for (let i = visStart; i < visEnd; i += calcStride) {
+      const px = xToPx(xs[i]).toFixed(1);
+      calcPts.push(`${px},${(mainBaseY - (yCalc[i] / maxY) * mainHeight).toFixed(1)}`);
+      diffPts.push(`${px},${(diffZeroY - yDiff[i] * diffScale).toFixed(1)}`);
+    }
+    parts.push(`<polyline fill="none" stroke="#C21E56" stroke-width="4" points="${calcPts.join(' ')}"/>`);
+
+    const tickTop = mainBaseY + 28;
+    const tickBot = mainBaseY + 68;
+    const tickD = (r.bragg_ticks || [])
+      .filter((tk) => tk.two_theta >= minX && tk.two_theta <= maxX)
+      .map((tk) => `M${xToPx(tk.two_theta).toFixed(1)},${tickTop}V${tickBot}`)
+      .join(' ');
+    if (tickD) parts.push(`<path d="${tickD}" stroke="#006b1b" stroke-width="3.5" fill="none"/>`);
+    parts.push(`<polyline fill="none" stroke="#0018c4" stroke-width="3" points="${diffPts.join(' ')}"/>`);
+    parts.push(`</g>`);
+
+    const rbText = r.metrics.r_bragg !== undefined ? `   RB = ${Number(r.metrics.r_bragg).toFixed(2)}%` : '';
+    parts.push(`<text x="${left + 36}" y="${top + 64}" font-family="'Times New Roman', Times, serif" font-size="38" fill="#000">${escapeHtml(r.phase_name)}</text>`);
+    parts.push(`<text x="${left + 36}" y="${top + 112}" font-family="'Times New Roman', Times, serif" font-size="34" fill="#000">${escapeHtml(`Rwp = ${r.metrics.rwp.toFixed(2)}%   Rp = ${r.metrics.rp.toFixed(2)}%${rbText}   χ² = ${r.metrics.chi2.toFixed(2)}`)}</text>`);
+    parts.push(`<text x="${left + 36}" y="${top + 156}" font-family="'Times New Roman', Times, serif" font-size="34" fill="#000">${escapeHtml(`a = ${r.metrics.a.toFixed(4)} Å   c = ${r.metrics.c.toFixed(4)} Å   D = ${r.metrics.crystallite_nm.toFixed(1)} nm`)}</text>`);
+    const refParts = (state.labels.refTag || `JCPDS No. | ${r.phase_id || ''}`).split('|').map((s) => s.trim());
+    if (refParts[0]) parts.push(`<text x="${right - 44}" y="${top + 64}" text-anchor="end" font-family="'Times New Roman', Times, serif" font-size="38" fill="#000">${escapeHtml(refParts[0])}</text>`);
+    if (refParts[1]) parts.push(`<text x="${right - 44}" y="${top + 110}" text-anchor="end" font-family="'Times New Roman', Times, serif" font-size="38" fill="#000">${escapeHtml(refParts[1])}</text>`);
+  } else {
+    const stickZoneH = 220;
+    const lam = getActiveWavelength();
+    parts.push(`<g clip-path="url(#plotClip)">`);
+    if (state.activeReference && Array.isArray(state.activeReference.peaks) && state.activeReference.peaks.length) {
+      let maxRefInt = 0;
+      for (const pk of state.activeReference.peaks) {
+        const iv = Number(pk.intensity);
+        if (Number.isFinite(iv) && iv > maxRefInt) maxRefInt = iv;
+      }
+      const intScale = maxRefInt > 0 ? maxRefInt : 100;
+      const stickD = [];
+      state.activeReference.peaks.forEach((pk) => {
+        const tt = refPeakTwoThetaForWavelength(pk, lam);
+        if (Number.isFinite(tt) && tt >= minX && tt <= maxX) {
+          const px = xToPx(tt);
+          const relInt = Math.max(2, Math.min(100, (Number(pk.intensity || 10) / intScale) * 100));
+          const barH = (relInt / 100) * (stickZoneH - 20);
+          stickD.push(`M${px.toFixed(1)},${bottom}V${(bottom - barH).toFixed(1)}`);
+        }
+      });
+      if (stickD.length) {
+        parts.push(`<path d="${stickD.join(' ')}" stroke="#000000" stroke-width="5.5" fill="none"/>`);
+      }
+    }
+
+    if (state.pattern) {
+      const baseLineY = bottom - stickZoneH - 45;
+      const peakAmpH = baseLineY - (top + 225);
+      const xs = state.pattern.two_theta;
+      const ys = getActiveDisplayIntensity();
+      const scaleMode = state.intensityScale || 'linear';
+      const visStart = Math.max(0, lowerBound(xs, minX) - 1);
+      const visEnd = Math.min(xs.length, upperBound(xs, maxX) + 1);
+      let minVal = Infinity;
+      let maxVal = -Infinity;
+      for (let i = visStart; i < visEnd; i++) {
+        if (xs[i] >= minX && xs[i] <= maxX) {
+          if (ys[i] < minVal) minVal = ys[i];
+          if (ys[i] > maxVal) maxVal = ys[i];
+        }
+      }
+      if (!Number.isFinite(minVal)) minVal = 0;
+      const stride = Math.max(1, Math.floor((visEnd - visStart) / 2800));
+      const pts = [];
+      for (let i = visStart; i < visEnd; i += stride) {
+        const px = xToPx(xs[i]);
+        const normY = normalizeIntensityForScale(ys[i], minVal, maxVal, scaleMode);
+        const py = baseLineY - normY * peakAmpH;
+        pts.push(`${px.toFixed(1)},${py.toFixed(1)}`);
+      }
+      parts.push(`<polyline fill="none" stroke="${escapeHtml(state.pattern.color || '#e60000')}" stroke-width="4.4" stroke-linejoin="round" points="${pts.join(' ')}"/>`);
+      parts.push(`</g>`);
+
+      // Pattern Legend
+      const legX = left + 42 + (state.labels.legendOffset.dx || 0);
+      const legY = top + 115 + (state.labels.legendOffset.dy || 0);
+      if (state.labels.legend) {
+        parts.push(`<line x1="${legX}" y1="${legY - 14}" x2="${legX + 68}" y2="${legY - 14}" stroke="${escapeHtml(state.pattern.color || '#e60000')}" stroke-width="6"/>`);
+        parts.push(`<text x="${legX + 92}" y="${legY}" font-family="'Times New Roman', Times, serif" font-size="44" fill="#000000">${escapeHtml(state.labels.legend)}</text>`);
+      }
+
+      // Vertical (hkl) labels
+      if (state.showHkl && state.indexed && state.indexed.peaks) {
+        state.indexed.peaks.forEach((pk) => {
+          if (!pk.show_label || !pk.hkl_str || pk.two_theta < minX || pk.two_theta > maxX) return;
+          let bestY = baseLineY;
+          let bestX = xToPx(pk.two_theta);
+          const wLo = lowerBound(xs, pk.two_theta - 0.45);
+          const wHi = upperBound(xs, pk.two_theta + 0.45);
+          for (let i = wLo; i < wHi; i++) {
+            const normY = normalizeIntensityForScale(ys[i], minVal, maxVal, scaleMode);
+            const py = baseLineY - normY * peakAmpH;
+            if (py < bestY) {
+              bestY = py;
+              bestX = xToPx(xs[i]);
+            }
+          }
+          const estTextW = pk.hkl_str.length * 22;
+          let anchorX = bestX + (pk.dx || 0);
+          let anchorY = bestY - 24 + (pk.dy || 0);
+          if (anchorY - estTextW < top + 14) {
+            anchorX = bestX + 44 + (pk.dx || 0);
+            anchorY = Math.max(top + estTextW + 20, bestY + estTextW * 0.55) + (pk.dy || 0);
+          }
+          parts.push(`<text transform="translate(${anchorX.toFixed(1)},${anchorY.toFixed(1)}) rotate(-90)" font-family="'Times New Roman', Times, serif" font-size="40" dominant-baseline="middle" fill="#000000">${escapeHtml(pk.hkl_str)}</text>`);
+        });
+      }
+    } else {
+      parts.push(`</g>`);
+    }
+
+    // Top-right JCPDS reference block
+    if (state.activeReference && state.labels.refTag) {
+      const refParts = (state.labels.refTag || '').split('|').map((s) => s.trim());
+      const line1 = refParts[0] || '';
+      const line2 = refParts[1] || '';
+      const estW = Math.max(line1.length, line2.length, 8) * 21;
+      const blockRight = right - 44 + (state.labels.refOffset.dx || 0);
+      const rx = blockRight - estW;
+      const ry = top + 98 + (state.labels.refOffset.dy || 0);
+      parts.push(`<line x1="${rx - 22}" y1="${ry - 34}" x2="${rx - 22}" y2="${line2 ? ry + 56 : ry + 6}" stroke="#000000" stroke-width="5.5"/>`);
+      if (line1) parts.push(`<text x="${rx}" y="${ry}" font-family="'Times New Roman', Times, serif" font-size="43" fill="#000000">${escapeHtml(line1)}</text>`);
+      if (line2) parts.push(`<text x="${rx}" y="${ry + 54}" font-family="'Times New Roman', Times, serif" font-size="43" fill="#000000">${escapeHtml(line2)}</text>`);
+    }
+  }
+
+  // 4-sided publication axes & ticks
+  parts.push(`<rect x="${left}" y="${top}" width="${plotW}" height="${plotH}" fill="none" stroke="#000000" stroke-width="4.2"/>`);
+  const majorStep = spanX <= 25 ? 5 : 10;
+  const minorStep = majorStep / 2;
+  const startTick = Math.ceil(minX / minorStep) * minorStep;
+  const tickLines = [];
+  for (let t = startTick; t <= maxX + 1e-6; t += minorStep) {
+    const px = xToPx(t);
+    const isMajor = Math.abs(t % majorStep) < 1e-4 || Math.abs((t % majorStep) - majorStep) < 1e-4;
+    tickLines.push(`M${px.toFixed(1)},${bottom}v${isMajor ? 22 : 12}`);
+    if (isMajor) {
+      parts.push(`<text x="${px.toFixed(1)}" y="${bottom + 66}" text-anchor="middle" font-family="'Times New Roman', Times, serif" font-size="44" fill="#000000">${Math.round(t)}</text>`);
+    }
+  }
+  if (tickLines.length) parts.push(`<path d="${tickLines.join(' ')}" stroke="#000000" stroke-width="4.2" fill="none"/>`);
+
+  const centerX = (left + right) / 2;
+  const xText = state.labels.xAxis || '2θ (degree)';
+  if (xText === '2θ (degree)') {
+    parts.push(`<text x="${centerX}" y="${bottom + 142}" text-anchor="middle" font-family="'Times New Roman', Times, serif" font-size="48" fill="#000000">2<tspan font-style="italic">θ</tspan> (degree)</text>`);
+  } else {
+    parts.push(`<text x="${centerX}" y="${bottom + 142}" text-anchor="middle" font-family="'Times New Roman', Times, serif" font-size="48" fill="#000000">${escapeHtml(xText)}</text>`);
+  }
+  const yText = state.labels.yAxis || 'Intensity (a.u.)';
+  parts.push(`<text transform="translate(72,${(top + bottom) / 2}) rotate(-90)" text-anchor="middle" dominant-baseline="middle" font-family="'Times New Roman', Times, serif" font-size="48" fill="#000000">${escapeHtml(yText)}</text>`);
+  parts.push(`</svg>`);
+  return parts.join('\n');
+}
+
+function downloadPublicationSvg() {
+  if (!state.pattern) return;
+  const svgStr = buildPublicationSvgString();
+  const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const refTag = state.activeReference ? state.activeReference.id : 'XRD';
+  a.href = url;
+  a.download = `XRD_${refTag}_Vector.svg`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  showToast('Exported publication Vector SVG', 'ok', 2000);
+}
+
+/* =========================================================================
+   WORKSPACE SESSION SAVE / LOAD (.diffracta.json)
+   ========================================================================= */
+function saveWorkspaceSession() {
+  if (!state.pattern) {
+    showToast('No XRD pattern loaded to save', 'err', 2000);
+    return;
+  }
+  const payload = {
+    diffracta_session: true,
+    version: 2,
+    saved_at: new Date().toISOString(),
+    pattern: state.pattern,
+    activeReference: state.activeReference,
+    labels: state.labels,
+    min2Theta: state.min2Theta,
+    max2Theta: state.max2Theta,
+    minPeakIntensity: state.minPeakIntensity,
+    peaksIndexedMode: state.peaksIndexedMode,
+    allIndexedPeaks: state.allIndexedPeaks,
+    deletedPeakPositions: state.deletedPeakPositions,
+    intensityScale: state.intensityScale,
+    smoothWindow: state.smoothWindow,
+    subtractBg: state.subtractBg,
+    wavelength: state.wavelength,
+    showHkl: state.showHkl,
+    rietveld: state.rietveld
+  };
+  const blob = new Blob([JSON.stringify(payload)], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const stem = String(state.pattern.label || 'session').replace(/[^A-Za-z0-9._\-]+/g, '_');
+  a.href = url;
+  a.download = `${stem}.diffracta.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  showToast(`Saved session ${stem}.diffracta.json`, 'ok', 2200);
+}
+
+function applyLoadedWorkspaceSession(session, filename = 'session.diffracta.json') {
+  state.pattern = session.pattern;
+  state.activeReference = session.activeReference || null;
+  if (session.labels) {
+    state.labels = {
+      xAxis: session.labels.xAxis || '2θ (degree)',
+      yAxis: session.labels.yAxis || 'Intensity (a.u.)',
+      legend: session.labels.legend || (state.pattern ? state.pattern.label : 'Sample'),
+      refTag: session.labels.refTag || '',
+      legendOffset: session.labels.legendOffset || { dx: 0, dy: 0 },
+      refOffset: session.labels.refOffset || { dx: 0, dy: 0 }
+    };
+  }
+  state.min2Theta = Number(session.min2Theta ?? state.pattern.min_2theta ?? 20);
+  state.max2Theta = Number(session.max2Theta ?? state.pattern.max_2theta ?? 70);
+  document.getElementById('min2ThetaInput').value = state.min2Theta;
+  document.getElementById('max2ThetaInput').value = state.max2Theta;
+
+  state.minPeakIntensity = Number(session.minPeakIntensity ?? 5);
+  document.getElementById('peakIntensityLimitInput').value = state.minPeakIntensity;
+  state.peaksIndexedMode = session.peaksIndexedMode || 'ref';
+  state.allIndexedPeaks = Array.isArray(session.allIndexedPeaks) ? session.allIndexedPeaks : [];
+  state.deletedPeakPositions = Array.isArray(session.deletedPeakPositions) ? session.deletedPeakPositions : [];
+  state.intensityScale = session.intensityScale || 'linear';
+  document.querySelectorAll('.scale-pill').forEach((b) => b.classList.toggle('active', b.dataset.iscale === state.intensityScale));
+
+  state.smoothWindow = parseInt(session.smoothWindow, 10) || 0;
+  document.getElementById('smoothSelect').value = String(state.smoothWindow);
+
+  state.subtractBg = Boolean(session.subtractBg);
+  const bgBtn = document.getElementById('subtractBgBtn');
+  if (bgBtn) {
+    bgBtn.classList.toggle('active', state.subtractBg);
+    bgBtn.setAttribute('aria-pressed', state.subtractBg ? 'true' : 'false');
+    bgBtn.textContent = state.subtractBg ? 'BG Sub: ON' : 'BG Sub: OFF';
+  }
+
+  state.wavelength = Number(session.wavelength) || 1.5406;
+  const wlSel = document.getElementById('wavelengthSelect');
+  if (wlSel) wlSel.value = state.wavelength.toFixed(4);
+
+  state.showHkl = session.showHkl !== false;
+  document.getElementById('toggleHklBtn').textContent = state.showHkl ? '(hkl) On' : '(hkl) Off';
+
+  state.rietveld = session.rietveld || null;
+  if (state.rietveld && state.rietveld.metrics) {
+    updateRietveldStatsUI(state.rietveld.metrics);
+  } else {
+    resetRietveldStatsUI();
+  }
+  state.viewMode = 'pattern';
+  updateViewTabs();
+  if (state.activeReference) syncCellInputsFromReference(state.activeReference);
+  invalidateSignalCache();
+  state.undoStack = [];
+  state.redoStack = [];
+  updateUndoRedoButtonsUI();
+  applyPeakIntensityFilter();
+  syncLabelInputs();
+  renderTraceList();
+  renderDbResults();
+  renderHklTable();
+  invalidatePlotCache();
+  renderGraph();
+  showToast(`Restored session ${filename}`, 'ok', 2400);
+}
+
+async function loadWorkspaceSessionFile(file) {
+  try {
+    const text = await file.text();
+    const obj = JSON.parse(text);
+    if (!obj || !obj.diffracta_session || !obj.pattern) {
+      throw new Error('Selected JSON is not a valid Diffracta workspace session');
+    }
+    applyLoadedWorkspaceSession(obj, file.name);
+  } catch (err) {
+    showToast(err && err.message ? err.message : 'Failed to load workspace session', 'err', 3400);
+  }
 }
 
 function base64ToUint8Array(base64) {
@@ -4856,16 +6056,39 @@ async function loadBundledSampleSqStatic() {
   }
 }
 
+function updateEngineModeBadgeUI() {
+  const badge = document.getElementById('engineModeBadge');
+  if (!badge) return;
+  if (state.backendAvailable) {
+    badge.textContent = 'FastAPI';
+    badge.classList.add('backend-on');
+    badge.title = 'Connected to local FastAPI + SciPy scientific engine';
+  } else {
+    badge.textContent = 'WASM';
+    badge.classList.remove('backend-on');
+    badge.title = 'Zero-backend client-side WASM crystallography engine';
+  }
+}
+
+window.addEventListener('unhandledrejection', (e) => {
+  const msg = e && e.reason && e.reason.message ? e.reason.message : '';
+  if (msg && !msg.includes('AbortError')) {
+    showToast(`Background task notice: ${msg}`, 'err', 3200);
+  }
+});
+
 async function initBackendAndSqStatus() {
   try {
     const resp = await fetch('/api/database/sq-status');
     if (!resp.ok) {
       state.backendAvailable = false;
+      updateEngineModeBadgeUI();
       await loadBundledSampleSqStatic();
       return;
     }
     const data = await resp.json();
     state.backendAvailable = true;
+    updateEngineModeBadgeUI();
     state.desktopDir = data.desktop_dir || '';
     state.sqIndex.rawPath = data.raw_path || '';
     state.sqIndex.files = data.files || [];
@@ -4880,6 +6103,7 @@ async function initBackendAndSqStatus() {
     }
   } catch (_) {
     state.backendAvailable = false;
+    updateEngineModeBadgeUI();
     await loadBundledSampleSqStatic();
   }
 }

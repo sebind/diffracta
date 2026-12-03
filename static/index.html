@@ -4,21 +4,29 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0F1713" />
-  <meta name="description" content="Diffracta — Publication-ready powder X-ray diffraction (XRD) phase identification, Miller indexing, and full-profile Rietveld refinement." />
+  <meta name="description" content="Diffracta — Publication-ready powder X-ray diffraction (XRD) phase identification, Miller indexing, full-profile Rietveld refinement, and 300 DPI / SVG figure export." />
+  <meta property="og:title" content="Diffracta — Powder XRD Analysis" />
+  <meta property="og:description" content="Publication-grade XRD phase search-match, QualX-style restraints, Miller indexing, Rietveld refinement, and 300 DPI / vector SVG figures." />
+  <meta property="og:type" content="website" />
   <title>Diffracta — XRD Analysis</title>
-  <link rel="icon" type="image/svg+xml" href="static/favicon.svg?v=8" />
-  <link rel="stylesheet" href="static/styles.css?v=8" />
+  <link rel="manifest" href="static/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="static/favicon.svg?v=11" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@1,600;1,700&display=swap" />
+  <link rel="stylesheet" href="static/styles.css?v=11" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <img src="static/favicon.svg?v=8" alt="Diffracta logo" class="brand-logo" width="28" height="28" />
+      <img src="static/favicon.svg?v=11" alt="Diffracta logo" class="brand-logo" width="28" height="28" />
       <span class="brand-title">Diffracta</span>
       <span class="brand-tag">XRD</span>
+      <span id="engineModeBadge" class="engine-badge" title="Active computation engine">WASM</span>
     </div>
 
     <div class="topbar-actions">
-      <select id="presetSelect" class="select preset-select">
+      <select id="presetSelect" class="select preset-select" aria-label="Sample XRD Preset">
         <option value="zno">ZnO Wurtzite</option>
         <option value="tio2">TiO₂ Anatase</option>
         <option value="batio3">BaTiO₃ Perovskite</option>
@@ -26,11 +34,19 @@
         <option value="al2o3">α-Al₂O₃ Corundum</option>
       </select>
 
-      <label class="btn" for="fileUploadInput">+ Upload XRD</label>
-      <input id="fileUploadInput" type="file" accept=".xy,.csv,.txt,.dat,.xrdml,.cif" hidden />
+      <label class="btn" for="fileUploadInput" title="Upload .xy, .csv, .txt, .dat, .xrdml, .cif, or .diffracta.json">+ Upload XRD</label>
+      <input id="fileUploadInput" type="file" accept=".xy,.csv,.txt,.dat,.xrdml,.cif,.json" hidden />
 
-      <button id="generateReportBtn" class="btn btn-chive">Report</button>
-      <button id="downloadPngBtn" class="btn btn-rose">300 DPI PNG</button>
+      <div class="topbar-btn-group" role="group" aria-label="Workspace Session">
+        <button id="saveSessionBtn" class="btn btn-sm" type="button" title="Save workspace session (.diffracta.json)">Save</button>
+        <label class="btn btn-sm" for="loadSessionInput" title="Load saved workspace session (.diffracta.json)">Open</label>
+        <input id="loadSessionInput" type="file" accept=".json,.diffracta.json" hidden />
+      </div>
+
+      <button id="generateReportBtn" class="btn btn-chive" type="button" title="Generate editable manuscript report">Report</button>
+      <button id="downloadSvgBtn" class="btn" type="button" title="Export crisp vector SVG for Illustrator / Inkscape / Journals">SVG</button>
+      <button id="downloadPngBtn" class="btn btn-rose" type="button" title="Export true 300 DPI PNG (1800×1575 px, pHYs=11811)">300 DPI PNG</button>
+      <button id="shortcutsHelpBtn" class="btn btn-sm btn-icon-help" type="button" title="Keyboard shortcuts &amp; workflow tips (?)" aria-label="Keyboard shortcuts">?</button>
     </div>
   </header>
 
@@ -135,10 +151,50 @@
         </div>
 
         <div class="toolbar-group">
-          <button id="manualModeBtn" class="btn btn-sm btn-manual-toggle">Manual Edit: ON</button>
-          <button id="toggleHklBtn" class="btn btn-sm">(hkl) On</button>
+          <button id="undoBtn" class="btn btn-sm btn-history" type="button" title="Undo manual edit (Ctrl+Z)" aria-label="Undo" disabled>↶</button>
+          <button id="redoBtn" class="btn btn-sm btn-history" type="button" title="Redo manual edit (Ctrl+Y)" aria-label="Redo" disabled>↷</button>
+          <button id="manualModeBtn" class="btn btn-sm btn-manual-toggle" type="button" title="Toggle interactive canvas label dragging &amp; inline editing (M)">Manual Edit: ON</button>
+          <button id="toggleHklBtn" class="btn btn-sm" type="button" title="Toggle Miller index labels on canvas (H)">(hkl) On</button>
           <span id="cursorReadout" class="cursor-readout">2θ: —</span>
         </div>
+      </div>
+
+      <!-- Compact Signal Processing & Optics Strip -->
+      <div class="signal-toolbar" aria-label="Signal Processing &amp; X-Ray Optics">
+        <div class="signal-group">
+          <span class="signal-label">Scale</span>
+          <div class="scale-pills" role="group" aria-label="Intensity scale">
+            <button class="scale-pill active" data-iscale="linear" type="button" title="Linear intensity">Lin</button>
+            <button class="scale-pill" data-iscale="sqrt" type="button" title="Square-root intensity (enhances minor peaks)">√I</button>
+            <button class="scale-pill" data-iscale="log" type="button" title="Log₁₀ intensity (reveals trace phases)">Log</button>
+          </div>
+        </div>
+
+        <div class="signal-group">
+          <span class="signal-label">Smooth</span>
+          <select id="smoothSelect" class="select signal-select" aria-label="Savitzky-Golay Smoothing" title="Non-destructive Savitzky–Golay polynomial smoothing">
+            <option value="0">Off</option>
+            <option value="5">SG 5-pt</option>
+            <option value="9">SG 9-pt</option>
+            <option value="15">SG 15-pt</option>
+          </select>
+        </div>
+
+        <button id="subtractBgBtn" class="btn btn-sm signal-toggle" type="button" aria-pressed="false" title="Non-destructive SNIP baseline / amorphous background subtraction">BG Sub: OFF</button>
+
+        <div class="signal-group">
+          <span class="signal-label">λ</span>
+          <select id="wavelengthSelect" class="select signal-select wavelength-select" aria-label="X-ray wavelength" title="X-ray anode radiation source (updates d-spacings, indexing &amp; Rietveld)">
+            <option value="1.5406">Cu Kα₁ (1.5406 Å)</option>
+            <option value="1.5418">Cu Kα (1.5418 Å)</option>
+            <option value="1.7890">Co Kα₁ (1.7890 Å)</option>
+            <option value="0.7093">Mo Kα₁ (0.7093 Å)</option>
+            <option value="2.2897">Cr Kα₁ (2.2897 Å)</option>
+            <option value="1.9360">Fe Kα₁ (1.9360 Å)</option>
+          </select>
+        </div>
+
+        <span class="signal-hint" title="Hold Shift and drag across the plot to zoom into a 2θ window; double-click to reset zoom">Shift+Drag: Box Zoom</span>
       </div>
 
       <div class="canvas-viewport" id="canvasViewport">
@@ -196,6 +252,19 @@
             </div>
           </div>
 
+          <div class="peak-filter-row">
+            <label class="field-tag" for="peakIntensityLimitInput" title="Avoid peaks with relative intensity I (%) less than this value">Intensity Limit — I (%) ≥</label>
+            <div class="peak-filter-controls">
+              <input id="peakIntensityLimitInput" class="input peak-limit-input" type="number" min="0" max="100" step="any" value="5" placeholder="0" title="Minimum peak intensity I (%) — peaks below this value are excluded from the list" />
+              <span id="peakCountBadge" class="peak-count-badge">0 peaks</span>
+            </div>
+          </div>
+
+          <div class="peak-quick-actions">
+            <button id="toggleAllHklBtn" class="btn btn-sm peak-action-btn" type="button" title="Show or hide all (hkl) labels in this list">Toggle All ✓</button>
+            <button id="copyPeaksBtn" class="btn btn-sm peak-action-btn" type="button" title="Copy peak list as TSV for Excel / Origin">Copy TSV</button>
+          </div>
+
           <div class="table-wrap">
             <table class="data-table">
               <thead>
@@ -210,6 +279,11 @@
               </thead>
               <tbody id="hklTableBody"></tbody>
             </table>
+          </div>
+
+          <div id="scherrerQuickSummary" class="scherrer-summary" title="Quick Scherrer crystallite size estimate (K = 0.9) from listed peak FWHMs">
+            <span>Scherrer D ≈ —</span>
+            <span>Mean FWHM: —</span>
           </div>
         </section>
 
@@ -324,7 +398,7 @@
     <div id="restraintsWindow" class="qx-window" role="dialog" aria-labelledby="restraintsWinTitle">
       <div id="restraintsTitleBar" class="qx-titlebar">
         <div class="qx-title-left">
-          <img src="static/favicon.svg?v=8" alt="Diffracta logo" class="qx-icon" width="22" height="22" />
+          <img src="static/favicon.svg?v=11" alt="Diffracta logo" class="qx-icon" width="22" height="22" />
           <span id="restraintsWinTitle">Restraints</span>
           <span class="brand-tag">Filter</span>
         </div>
@@ -511,8 +585,35 @@
     </div>
   </div>
 
+  <!-- Keyboard Shortcuts & Tips Modal -->
+  <div id="shortcutsModal" class="popup-backdrop" hidden>
+    <div class="shortcuts-dialog" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle">
+      <div class="db-index-header">
+        <span id="shortcutsTitle" class="db-index-title">Keyboard Shortcuts &amp; Canvas Controls</span>
+        <button id="closeShortcutsBtn" class="icon-btn" type="button" title="Close">✕</button>
+      </div>
+      <div class="shortcuts-body">
+        <div class="shortcut-grid">
+          <div class="shortcut-row"><kbd>Scroll</kbd><span>Zoom 2θ axis centered on cursor</span></div>
+          <div class="shortcut-row"><kbd>Shift + Drag</kbd><span>Box-zoom into exact 2θ window</span></div>
+          <div class="shortcut-row"><kbd>Drag</kbd><span>Pan 2θ range (or drag labels in Manual Edit)</span></div>
+          <div class="shortcut-row"><kbd>Double-Click</kbd><span>Reset 2θ view to full scan range</span></div>
+          <div class="shortcut-row"><kbd>Ctrl + Z</kbd> / <kbd>Y</kbd><span>Undo / Redo manual label &amp; peak edits</span></div>
+          <div class="shortcut-row"><kbd>M</kbd><span>Toggle Manual Edit mode</span></div>
+          <div class="shortcut-row"><kbd>H</kbd><span>Show / Hide (hkl) peak labels</span></div>
+          <div class="shortcut-row"><kbd>R</kbd><span>Run Rietveld refinement</span></div>
+          <div class="shortcut-row"><kbd>F</kbd><span>Fit full 2θ scan range</span></div>
+          <div class="shortcut-row"><kbd>Esc</kbd><span>Close active editor or modal dialog</span></div>
+        </div>
+        <div class="shortcuts-tip">
+          <strong>Pro Tip:</strong> Drag and drop <code>.xy</code>, <code>.csv</code>, <code>.xrdml</code>, <code>.cif</code>, <code>.sq</code>, or saved <code>.diffracta.json</code> session files directly onto the plot canvas. Switch between <strong>Lin / √I / Log</strong> scales and non-destructive <strong>SNIP BG</strong> subtraction to inspect weak minor phases before running Auto Match or Rietveld refinement.
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
-  <script src="static/app.js?v=9"></script>
+  <script src="static/app.js?v=11"></script>
 </body>
 </html>

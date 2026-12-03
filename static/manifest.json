@@ -1,0 +1,17 @@
+{
+  "name": "Diffracta — Powder XRD Analysis",
+  "short_name": "Diffracta",
+  "description": "Publication-grade powder X-ray diffraction phase identification, Miller indexing, Rietveld refinement, and 300 DPI / SVG figure export.",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#0F1713",
+  "theme_color": "#0F1713",
+  "icons": [
+    {
+      "src": "favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

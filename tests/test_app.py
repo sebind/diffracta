@@ -869,6 +869,145 @@ def test_static_github_pages_database_engine_no_1500_cap():
         assert fn_name in js, f"Missing static database engine function: {fn_name}"
 
 
+def test_miller_indices_peak_intensity_limit():
+    """Verifies Miller indices peak list filters out peaks below min_intensity_pct and detects weak peaks when lowered."""
+    series = xrd_engine.get_default_zno_series()
+    db = xrd_engine.load_local_database()
+    zno = next(p for p in db if p["id"] == "036-1451")
+    tt = series[0]["two_theta"]
+    yy = series[0]["intensity"]
+
+    # 1. Default ~5% limit returns the 8 ZnO reflections >= 5%
+    res_def = client.post(
+        "/api/index-peaks",
+        json={"two_theta": tt, "intensity": yy, "reference_phase": zno, "min_intensity_pct": 5.0},
+    )
+    assert res_def.status_code == 200
+    peaks_def = res_def.json()["peaks"]
+    assert len(peaks_def) == 8
+    assert all(p["intensity"] >= 5.0 for p in peaks_def)
+
+    # 2. Raising limit to 25% avoids weaker reflections (< 25%) in the list
+    res_high = client.post(
+        "/api/index-peaks",
+        json={"two_theta": tt, "intensity": yy, "reference_phase": zno, "min_intensity_pct": 25.0},
+    )
+    assert res_high.status_code == 200
+    peaks_high = res_high.json()["peaks"]
+    assert 0 < len(peaks_high) < len(peaks_def)
+    assert all(p["intensity"] >= 25.0 for p in peaks_high)
+    hkls_high = {p["hkl_str"] for p in peaks_high}
+    assert "(101)" in hkls_high
+    assert "(100)" in hkls_high
+    assert "(201)" not in hkls_high
+
+    # 3. Lowering limit to 2% includes weak ZnO (200) reflection (~4.2%)
+    res_low = client.post(
+        "/api/index-peaks",
+        json={"two_theta": tt, "intensity": yy, "reference_phase": zno, "min_intensity_pct": 2.0},
+    )
+    assert res_low.status_code == 200
+    peaks_low = res_low.json()["peaks"]
+    assert len(peaks_low) == 9
+    assert any(p["hkl_str"] == "(200)" and 2.0 <= p["intensity"] < 5.5 for p in peaks_low)
+
+    # 4. Report endpoint also respects min_intensity_pct
+    res_rep = client.post(
+        "/api/report",
+        json={"two_theta": tt, "intensity": yy, "sample_name": "ZnO_Filtered", "phase": zno, "min_intensity_pct": 30.0},
+    )
+    assert res_rep.status_code == 200
+    rep_peaks = res_rep.json()["indexed"]["peaks"]
+    assert len(rep_peaks) == 4
+    assert all(p["intensity"] >= 30.0 for p in rep_peaks)
+
+
+def test_local_database_mtime_cache_and_mutation_isolation():
+    """Verifies mtime-cached local DB returns fresh copies and stays fast without leaking mutations."""
+    first = xrd_engine.load_local_database(include_sq=False)
+    assert len(first) >= 16
+    first[0]["name"] = "MUTATED_TEST_SENTINEL"
+
+    second = xrd_engine.load_local_database(include_sq=False)
+    assert second[0]["name"] != "MUTATED_TEST_SENTINEL"
+    assert len(second) == len(first)
+
+
+def test_multi_wavelength_indexing_co_ka():
+    """Verifies /api/index-peaks supports non-Cu anode wavelengths (e.g. Co Kα1 = 1.7890 Å)."""
+    import math
+    import numpy as np
+
+    db = xrd_engine.load_local_database(include_sq=False)
+    zno = next(p for p in db if p["id"] == "036-1451")
+    lam_co = 1.7890
+    tt = np.linspace(25.0, 85.0, 1500)
+    yy = np.full_like(tt, 60.0)
+    for pk in zno["peaks"]:
+        s_co = lam_co / (2.0 * pk["d"])
+        if 0.0 < s_co < 0.99:
+            pos_co = 2.0 * math.degrees(math.asin(s_co))
+            if 25.0 <= pos_co <= 85.0:
+                yy += xrd_engine.pseudo_voigt(tt, pos_co, pk["intensity"] * 16.0, 0.22, 0.5)
+
+    res = client.post(
+        "/api/index-peaks",
+        json={
+            "two_theta": np.round(tt, 4).tolist(),
+            "intensity": np.round(yy, 2).tolist(),
+            "reference_phase": zno,
+            "wavelength": lam_co,
+            "min_intensity_pct": 10.0,
+        },
+    )
+    assert res.status_code == 200
+    peaks = res.json()["peaks"]
+    p101 = next((p for p in peaks if p["hkl_str"] == "(101)"), None)
+    assert p101 is not None
+    # ZnO (101) d = 2.4759 Å -> 2theta(Co Kα1) ≈ 42.36°
+    assert abs(p101["two_theta"] - 42.36) < 0.20
+    assert abs(p101["d_obs"] - 2.4759) < 0.015
+
+
+def test_production_headers_manifest_and_v2_frontend_features():
+    """Verifies production security/cache headers, valid PWA manifest, non-blocking CSS, and v2 JS features."""
+    import json
+
+    res_static = client.get("/static/styles.css?v=11")
+    assert res_static.status_code == 200
+    assert "immutable" in res_static.headers.get("cache-control", "")
+    assert res_static.headers.get("x-frame-options") == "SAMEORIGIN"
+    assert "camera=()" in res_static.headers.get("permissions-policy", "")
+
+    res_api = client.get("/api/database/local")
+    assert res_api.status_code == 200
+    assert "no-store" in res_api.headers.get("cache-control", "")
+
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    manifest = json.loads(open(os.path.join(base, "static", "manifest.json"), encoding="utf-8").read())
+    assert manifest["name"].startswith("Diffracta")
+    assert manifest["display"] == "standalone"
+
+    css = open(os.path.join(base, "static", "styles.css"), encoding="utf-8").read()
+    assert "@import url(" not in css, "Avoid render-blocking @import in CSS"
+
+    js = open(os.path.join(base, "static", "app.js"), encoding="utf-8").read()
+    for sym in (
+        "function renderOverlaysOnly(",
+        "function savitzkyGolaySmooth(",
+        "function estimateSnipBackground(",
+        "function buildPublicationSvgString(",
+        "function saveWorkspaceSession(",
+        "function undoEdit(",
+        "function redoEdit(",
+        "function updateScherrerQuickSummary(",
+        "function bindHklTableDelegation(",
+    ):
+        assert sym in js, f"Missing v2 feature symbol in static/app.js: {sym}"
+
+
+
+
 
 
 

@@ -27,11 +27,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Diffracta",
-    version="1.0.0",
+    version="2.0.0",
     lifespan=lifespan
 )
 
-app.add_middleware(GZipMiddleware, minimum_size=1000)
+app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -45,6 +45,13 @@ async def add_security_headers(request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    path = request.url.path
+    if path.startswith("/static/") and request.url.query:
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    elif path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -85,6 +92,8 @@ class IndexPeaksRequest(BaseModel):
     cell: Optional[Dict[str, float]] = None
     tolerance_deg: float = 0.55
     prominence_pct: float = 5.0
+    min_intensity_pct: Optional[float] = None
+    wavelength: float = 1.5406
 
 
 class RietveldRequest(BaseModel):
@@ -108,7 +117,7 @@ def sanitize_filename(name: str, default: str = "custom.cif") -> str:
 def health_check():
     return {
         "status": "ok",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "database_dir": xrd_engine.DATABASE_DIR
     }
 
@@ -116,7 +125,7 @@ def health_check():
 @app.get("/api/init")
 def api_init():
     series = xrd_engine.get_default_zno_series()
-    local_db = xrd_engine.load_local_database()
+    local_db = xrd_engine.load_local_database(include_sq=False)
     zno_ref = next((p for p in local_db if p.get("id") == "036-1451"), local_db[0] if local_db else None)
 
     top_trace = series[-1] if series else {"two_theta": [], "intensity": []}
@@ -184,7 +193,7 @@ def api_get_local_db():
     return {
         "database_dir": xrd_engine.DATABASE_DIR,
         "sq_status": xrd_engine.get_sq_database_status(),
-        "phases": xrd_engine.load_local_database()
+        "phases": xrd_engine.load_local_database(include_sq=False)
     }
 
 
@@ -427,7 +436,9 @@ def api_index_peaks(req: IndexPeaksRequest):
         system=req.system,
         cell=req.cell,
         tolerance_deg=req.tolerance_deg,
-        prominence_pct=req.prominence_pct
+        prominence_pct=req.prominence_pct,
+        min_intensity_pct=req.min_intensity_pct,
+        wavelength=req.wavelength,
     )
     return res
 
@@ -451,6 +462,7 @@ class ReportRequest(BaseModel):
     sample_name: str = "Sample"
     wavelength: float = 1.5406
     phase: Optional[Dict[str, Any]] = None
+    min_intensity_pct: Optional[float] = None
 
 
 @app.post("/api/report")
@@ -462,7 +474,8 @@ def api_generate_report(req: ReportRequest):
         req.intensity,
         sample_name=req.sample_name,
         wavelength=req.wavelength,
-        phase=req.phase
+        phase=req.phase,
+        min_intensity_pct=req.min_intensity_pct,
     )
 
 

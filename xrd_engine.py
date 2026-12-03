@@ -17,6 +17,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATABASE_DIR = os.environ.get("DIFFRACTA_DB_DIR", os.path.join(BASE_DIR, "database"))
 SAMPLE_DIR = os.environ.get("DIFFRACTA_SAMPLE_DIR", os.path.join(BASE_DIR, "sample_data"))
 SQ_CONFIG_PATH = os.path.join(DATABASE_DIR, "sq_index.cfg")
+CU_KA_WAVELENGTH = 1.5406
 
 ALL_ELEMENTS_103 = [
     "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
@@ -2298,7 +2299,18 @@ def load_phases_from_sq(
             except Exception:
                 pass
 
-        total_count = int(cur.execute(f"SELECT COUNT(*) FROM {main_table}").fetchone()[0])
+        total_count = 0
+        if infodb_table:
+            try:
+                info_cols = [c.lower() for c in tables.get(infodb_table, [])]
+                if "ncard" in info_cols:
+                    nc_row = cur.execute(f"SELECT ncard FROM {infodb_table} LIMIT 1").fetchone()
+                    if nc_row and nc_row[0] and int(nc_row[0]) > 0:
+                        total_count = int(nc_row[0])
+            except Exception:
+                total_count = 0
+        if total_count <= 0:
+            total_count = int(cur.execute(f"SELECT COUNT(*) FROM {main_table}").fetchone()[0])
 
         name_col = pick_col("name", "chem_name", "chemical_name", "compound", "cname", "title")
         mineral_col = pick_col("mineralname", "mineral_name", "mineral")
@@ -2562,7 +2574,10 @@ def load_phases_from_sq(
         sql = f"SELECT rowid AS _rowid_, * FROM {main_table}"
         if where_clauses:
             sql += " WHERE " + " AND ".join(where_clauses)
-        scan_cap = max(limit * 6, 3000)
+        if not restraints and not q_clean and not exp_peaks:
+            scan_cap = max(1, min(limit, 250))
+        else:
+            scan_cap = max(limit * 6, 3000)
         sql += f" LIMIT {scan_cap}"
 
         rows = cur.execute(sql, sql_params).fetchall()
@@ -3149,21 +3164,29 @@ def filter_phases_by_restraints(
     return out
 
 
-def load_local_database(
-    include_sq: bool = True,
-    restraints: Optional[Dict[str, Any]] = None,
-    query: str = "",
-    exp_peaks: Optional[List[Dict[str, Any]]] = None,
-    tolerance_deg: float = 0.45
-) -> List[Dict[str, Any]]:
-    """Loads reference phases from database/ (.json, .cif, .sq) plus any indexed local .sq databases."""
-    ensure_directories_and_seed()
-    phases_by_id: Dict[str, Dict[str, Any]] = {}
+_LOCAL_DIR_CARDS_CACHE: Dict[str, Any] = {"sig": None, "phases": {}}
 
-    # 1. Load JSON cards first
-    for jpath in sorted(glob.glob(os.path.join(DATABASE_DIR, "*.json"))):
-        if os.path.basename(jpath).startswith("."):
+
+def _get_cached_database_dir_phases() -> Dict[str, Dict[str, Any]]:
+    """Loads and mtime-caches JSON/CIF reference cards from DATABASE_DIR to avoid repeated disk I/O."""
+    json_paths = [
+        p for p in sorted(glob.glob(os.path.join(DATABASE_DIR, "*.json")))
+        if not os.path.basename(p).startswith(".")
+    ]
+    cif_paths = sorted(glob.glob(os.path.join(DATABASE_DIR, "*.cif")))
+    sig_items = []
+    for p in json_paths + cif_paths:
+        try:
+            st = os.stat(p)
+            sig_items.append((p, st.st_mtime_ns, st.st_size))
+        except OSError:
             continue
+    sig = tuple(sig_items)
+    if _LOCAL_DIR_CARDS_CACHE["sig"] == sig:
+        return {k: dict(v) for k, v in _LOCAL_DIR_CARDS_CACHE["phases"].items()}
+
+    phases_by_id: Dict[str, Dict[str, Any]] = {}
+    for jpath in json_paths:
         try:
             with open(jpath, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -3174,8 +3197,7 @@ def load_local_database(
         except Exception:
             continue
 
-    # 2. Load any standalone .cif files in database/ that don't have a matching JSON card
-    for cpath in sorted(glob.glob(os.path.join(DATABASE_DIR, "*.cif"))):
+    for cpath in cif_paths:
         stem = os.path.splitext(os.path.basename(cpath))[0]
         already = any(stem.endswith(pid) or pid == stem for pid in phases_by_id)
         if already:
@@ -3188,6 +3210,22 @@ def load_local_database(
                     phases_by_id[stem] = enrich_phase_metadata(parsed)
         except Exception:
             continue
+
+    _LOCAL_DIR_CARDS_CACHE["sig"] = sig
+    _LOCAL_DIR_CARDS_CACHE["phases"] = phases_by_id
+    return {k: dict(v) for k, v in phases_by_id.items()}
+
+
+def load_local_database(
+    include_sq: bool = True,
+    restraints: Optional[Dict[str, Any]] = None,
+    query: str = "",
+    exp_peaks: Optional[List[Dict[str, Any]]] = None,
+    tolerance_deg: float = 0.45
+) -> List[Dict[str, Any]]:
+    """Loads reference phases from database/ (.json, .cif, .sq) plus any indexed local .sq databases."""
+    ensure_directories_and_seed()
+    phases_by_id: Dict[str, Dict[str, Any]] = _get_cached_database_dir_phases()
 
     # 3. Load any custom local CIF/JSON directories and .sq files indexed via `db index`
     cfg = load_sq_index_config()
@@ -3978,13 +4016,45 @@ def assign_miller_indices(
     system: str = "Hexagonal",
     cell: Optional[Dict[str, float]] = None,
     tolerance_deg: float = 0.55,
-    prominence_pct: float = 5.0
+    prominence_pct: float = 5.0,
+    min_intensity_pct: Optional[float] = None,
+    wavelength: float = CU_KA_WAVELENGTH,
 ) -> Dict[str, Any]:
     """Assigns Miller indices (hkl) to experimental peaks using a reference phase or unit cell parameters."""
-    exp_peaks = detect_experimental_peaks(two_theta, intensity, prominence_pct=prominence_pct)
+    lam = float(wavelength) if wavelength and float(wavelength) > 0.1 else CU_KA_WAVELENGTH
+    if min_intensity_pct is not None:
+        min_int = max(0.0, float(min_intensity_pct))
+        eff_prom = max(1.0, min(float(prominence_pct), min_int))
+        exp_peaks = detect_experimental_peaks(two_theta, intensity, prominence_pct=eff_prom)
+        exp_peaks = [ep for ep in exp_peaks if float(ep.get("intensity", 0.0)) >= min_int]
+    else:
+        exp_peaks = detect_experimental_peaks(two_theta, intensity, prominence_pct=prominence_pct)
+
+    # Recompute d-spacing with requested wavelength if non-default
+    if abs(lam - CU_KA_WAVELENGTH) > 1e-4:
+        for ep in exp_peaks:
+            sin_t = math.sin(math.radians(ep["two_theta"] / 2.0))
+            if sin_t > 1e-6:
+                ep["d"] = round(lam / (2.0 * sin_t), 4)
 
     if reference_phase and reference_phase.get("peaks"):
-        ref_peaks = reference_phase["peaks"]
+        raw_ref_peaks = reference_phase["peaks"]
+        if abs(lam - CU_KA_WAVELENGTH) > 1e-4:
+            ref_peaks = []
+            for rp in raw_ref_peaks:
+                d_val = float(rp.get("d") or 0.0)
+                if d_val <= 0 and rp.get("two_theta"):
+                    s0 = math.sin(math.radians(float(rp["two_theta"]) / 2.0))
+                    d_val = CU_KA_WAVELENGTH / (2.0 * s0) if s0 > 1e-6 else 0.0
+                if d_val > 0:
+                    s_new = lam / (2.0 * d_val)
+                    if 0.0 < s_new < 0.998:
+                        rp_copy = dict(rp)
+                        rp_copy["two_theta"] = round(2.0 * math.degrees(math.asin(s_new)), 4)
+                        rp_copy["d"] = round(d_val, 4)
+                        ref_peaks.append(rp_copy)
+        else:
+            ref_peaks = raw_ref_peaks
         used_System = reference_phase.get("system", system)
         used_Cell = reference_phase.get("cell", cell or {"a": 3.25, "b": 3.25, "c": 5.20, "alpha": 90, "beta": 90, "gamma": 120})
     else:
@@ -3993,6 +4063,7 @@ def assign_miller_indices(
         ref_peaks = compute_d_spacings_for_cell(
             used_System,
             used_Cell,
+            wavelength=lam,
             min_2theta=min(two_theta),
             max_2theta=max(two_theta)
         )
@@ -4005,6 +4076,7 @@ def assign_miller_indices(
             calc_cell_peaks = compute_d_spacings_for_cell(
                 used_System,
                 used_Cell,
+                wavelength=lam,
                 min_2theta=min(two_theta),
                 max_2theta=max(two_theta),
             )
@@ -4619,7 +4691,8 @@ def generate_full_report(
     intensity: List[float],
     sample_name: str = "Sample",
     wavelength: float = 1.5406,
-    phase: Optional[Dict[str, Any]] = None
+    phase: Optional[Dict[str, Any]] = None,
+    min_intensity_pct: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Runs automated phase resolution (if needed), Miller indexing, and Rietveld refinement for a full report."""
     matches = search_match_phases(two_theta, intensity, tolerance_deg=0.45) if phase is None else []
@@ -4630,7 +4703,9 @@ def generate_full_report(
         intensity,
         reference_phase=best_phase,
         tolerance_deg=0.55,
-        prominence_pct=5.0
+        prominence_pct=5.0,
+        min_intensity_pct=min_intensity_pct,
+        wavelength=wavelength,
     )
     rietveld = run_rietveld_refinement(
         two_theta,
